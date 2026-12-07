@@ -16,7 +16,7 @@ export const secretNames = [
 
 export type SecretName = (typeof secretNames)[number]
 
-export const secretsStoreName = 'default_secrets_store' as const
+export const secretsStoreName = 'default-secrets-store' as const
 
 export type SecretError = Data.TaggedEnum<{
   SecretUnavailable: {

@@ -4,7 +4,7 @@ Zero-secret authentication proxy middleware on Cloudflare Workers, built with Ef
 
 ## Overview
 
-`auth-proxy` runs behind Cloudflare Gateway `Forward` (`GatewayMiddleware` on `WorkerEntrypoint`) and also exposes a standard Alchemy Worker `fetch` entrypoint. AI agents send requests without holding raw credentials; the Worker injects scoped credentials from Cloudflare Secrets Store (`default_secrets_store`) and streams request/response bodies directly to upstream services.
+`auth-proxy` runs behind Cloudflare Gateway `Forward` (`GatewayMiddleware` on `WorkerEntrypoint`) and also exposes a standard Alchemy Worker `fetch` entrypoint. AI agents send requests without holding raw credentials; the Worker injects scoped credentials from Cloudflare Secrets Store (`default-secrets-store`) and streams request/response bodies directly to upstream services.
 
 - **GitHub Proxy**: Dynamically resolves `owner -> installation_id` via `GET /app/installations`, caches short-lived installation tokens per owner, and restricts issuance to allowed owners (`totto2727`, `totto2727-*`). Pure read operations fall back to `GITHUB_READ_ALL_TOKEN`.
 - **Turso Proxy**: Uses `TURSO_API_TOKEN` for `api.turso.tech`, and dynamically issues and caches short-lived database JWTs via `POST /v1/organizations/{org}/databases/{dbName}/auth/tokens` for HTTPS SQL data plane requests (`*.turso.io`).
@@ -12,7 +12,7 @@ Zero-secret authentication proxy middleware on Cloudflare Workers, built with Ef
 
 ## Supported services and secrets
 
-Secrets Store name: `default_secrets_store` (`workers` scope, 8 secrets).
+Secrets Store name: `default-secrets-store` (`workers` scope, 8 secrets, provisioned by `infra` Pulumi ESC and reference-bound via `CLOUDFLARE_SECRETS_STORE_ID`).
 
 | Service                | Target hosts / paths                                              | Secret names                                                       |
 | ---------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------ |

@@ -1,22 +1,57 @@
 import * as Cloudflare from '@alchemy.run/cloudflare'
+import { Worker as AlchemyWorkerHost, WorkerEnvironment } from '@alchemy.run/cloudflare/Workers'
 import { RuntimeContext } from 'alchemy/RuntimeContext'
-import { Config, Effect, Layer, Redacted } from 'effect'
+import { Array, Config, Effect, Layer, Redacted, String } from 'effect'
 import { FetchHttpClient, HttpClient, HttpRouter } from 'effect/http'
 
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { makeGraphQLNodeOwnerResolver } from './github-proxy.ts'
 import { AuthProxyRoutes, parseCsvList, ProxyRegistryLive } from './router.ts'
-import { SecretStoreFromBindings, secretsStoreName } from './secrets.ts'
+import { SecretStoreFromBindings, SecretStoreFromRawEnv, secretsStoreName } from './secrets.ts'
 import type { SecretBindings, SecretName } from './secrets.ts'
 import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { UpstreamTransportFromHttpClient } from './upstream.ts'
 
 export class Worker extends Cloudflare.Worker<Worker, Cloudflare.WorkerShape>()('auth-proxy') {}
 
+const managedSecretNames: SecretName[] = [
+  'GITHUB_APP_ID',
+  'GITHUB_APP_PRIVATE_KEY',
+  'GITHUB_READ_ALL_TOKEN',
+  'CLOUDFLARE_BROWSER_RUN_TOKEN',
+  'CONTEXT7_API_KEY',
+  'MONID_API_KEY',
+  'PROJEKTOR_API_TOKEN',
+  'TURSO_API_TOKEN',
+]
+
 const emptySecret = Redacted.make('')
 
 const optionalSecretConfig = (name: SecretName): Config.Config<Redacted.Redacted> =>
   Config.Redacted(name).pipe(Config.withDefault(emptySecret))
+
+const bindLocalSecrets = Effect.gen(function* () {
+  const store = yield* Cloudflare.SecretsStore.Store(secretsStoreName, {
+    adopt: true,
+    name: secretsStoreName,
+  })
+  const entries = yield* Effect.forEach(managedSecretNames, (name) =>
+    Effect.gen(function* () {
+      const value = yield* optionalSecretConfig(name)
+      const resource = yield* Cloudflare.SecretsStore.Secret(name, {
+        name,
+        store,
+        value,
+      })
+      const client = yield* Cloudflare.SecretsStore.ReadSecret(resource).pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- Local dev composition root attaches Alchemy's Secrets Store binding provider.
+        Effect.provide(Cloudflare.SecretsStore.ReadSecretBinding),
+      )
+      return [name, client] as const
+    }),
+  )
+  return Object.fromEntries(Array.fromIterable(entries)) as SecretBindings
+})
 
 // oxlint-disable-next-line import/no-default-export -- Alchemy Worker entrypoint requires default export.
 export default Worker.make(
@@ -27,34 +62,26 @@ export default Worker.make(
     vite: {},
   },
   Effect.gen(function* () {
-    const store = yield* Cloudflare.SecretsStore.Store(secretsStoreName, {
-      adopt: true,
-      name: secretsStoreName,
-    })
+    // Production deploys reference infra-managed `default-secrets-store` by store_id without duplicating resources.
+    // Local `alchemy dev` falls back to simulated Secrets Store resources when CLOUDFLARE_SECRETS_STORE_ID is unset.
+    const externalStoreId = String.trim(
+      yield* Config.String('CLOUDFLARE_SECRETS_STORE_ID').pipe(Config.withDefault('')),
+    )
+    const workerEnv = yield* WorkerEnvironment
+    const host = yield* AlchemyWorkerHost
 
-    const bindSecret = Effect.fn(function* (name: SecretName) {
-      const value = yield* optionalSecretConfig(name)
-      const resource = yield* Cloudflare.SecretsStore.Secret(name, {
-        name,
-        store,
-        value,
-      })
-      return yield* Cloudflare.SecretsStore.ReadSecret(resource).pipe(
-        // oxlint-disable-next-line rules/no-effect-provide -- Worker composition root attaches the Alchemy Secrets Store binding provider.
-        Effect.provide(Cloudflare.SecretsStore.ReadSecretBinding),
-      )
+    const localBindings: SecretBindings = yield* Effect.gen(function* () {
+      if (!String.isEmpty(externalStoreId)) {
+        yield* Effect.forEach(managedSecretNames, (name) =>
+          host.bind`secrets-store-${name}`({
+            bindings: [{ name, secretName: name, storeId: externalStoreId, type: 'secrets_store_secret' }],
+          }),
+        )
+        // oxlint-disable-next-line rules/no-empty-object -- External store bindings are read directly from WorkerEnvironment at request time.
+        return {}
+      }
+      return yield* bindLocalSecrets
     })
-
-    const bindings: SecretBindings = {
-      CLOUDFLARE_BROWSER_RUN_TOKEN: yield* bindSecret('CLOUDFLARE_BROWSER_RUN_TOKEN'),
-      CONTEXT7_API_KEY: yield* bindSecret('CONTEXT7_API_KEY'),
-      GITHUB_APP_ID: yield* bindSecret('GITHUB_APP_ID'),
-      GITHUB_APP_PRIVATE_KEY: yield* bindSecret('GITHUB_APP_PRIVATE_KEY'),
-      GITHUB_READ_ALL_TOKEN: yield* bindSecret('GITHUB_READ_ALL_TOKEN'),
-      MONID_API_KEY: yield* bindSecret('MONID_API_KEY'),
-      PROJEKTOR_API_TOKEN: yield* bindSecret('PROJEKTOR_API_TOKEN'),
-      TURSO_API_TOKEN: yield* bindSecret('TURSO_API_TOKEN'),
-    }
 
     const githubAllowedOwnersRaw = yield* Config.String('GITHUB_ALLOWED_OWNERS').pipe(Config.withDefault(''))
     const monidHostsRaw = yield* Config.String('MONID_HOSTS').pipe(Config.withDefault(''))
@@ -71,7 +98,9 @@ export default Worker.make(
     return {
       fetch: Effect.gen(function* () {
         const runtimeContext = yield* RuntimeContext
-        const secretStoreLayer = SecretStoreFromBindings(bindings, runtimeContext)
+        const secretStoreLayer = String.isEmpty(externalStoreId)
+          ? SecretStoreFromBindings(localBindings, runtimeContext)
+          : SecretStoreFromRawEnv(workerEnv as Record<string, unknown>)
         const httpClientLayer = FetchHttpClient.layer
         const tokenDepsLayer = Layer.mergeAll(secretStoreLayer, httpClientLayer)
         const httpClient = yield* Effect.gen(function* () {
