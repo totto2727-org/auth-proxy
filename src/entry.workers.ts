@@ -63,7 +63,7 @@ export default Worker.make(
     vite: {},
   },
   Effect.gen(function* () {
-    // Production deploys reference infra-managed `default-secrets-store` by store_id without duplicating resources.
+    // Production deploys reference infra-managed `auth-proxy-secrets-store` (ESC: `cloudflare-auth-proxy-secrets-store/production`) by store_id without duplicating resources.
     // Local `alchemy dev` falls back to simulated Secrets Store resources when CLOUDFLARE_SECRETS_STORE_ID is unset.
     const externalStoreId = String.trim(
       yield* Config.String('CLOUDFLARE_SECRETS_STORE_ID').pipe(Config.withDefault('')),
