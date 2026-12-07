@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+.vite/
+.vite-plus/
+.direnv/
+result
+result-*
+.alchemy/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+tmp/
+.DS_Store

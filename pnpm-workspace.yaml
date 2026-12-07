@@ -1,0 +1,22 @@
+packages:
+  - .
+
+catalog:
+  vite-plus: 1.9.0
+
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true
+
+# User-authorized exception for freshly published @totto2727/oxlint 0.7.0 (remove after 24h).
+minimumReleaseAgeExclude:
+  - '@totto2727/oxlint@0.7.0'
+
+# Vite+ requires its matching Vite core and Vitest versions.
+overrides:
+  'vite@*': npm:@voidzero-dev/vite-plus-core@8.4.0
+  'vitest@*': 5.1.2
+
+allowBuilds:
+  vite-plus: false
+  # Miniflare's real workerd runtime validates its platform binary during installation.
+  workerd: true
