@@ -9,16 +9,6 @@ import { AuthProxyRoutes, ProxyRegistryLive } from './router.ts'
 import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { UpstreamTransportFromGatewayNext } from './upstream.ts'
 
-export interface WorkerEntrypointLike {
-  env: Record<string, unknown>
-}
-
-export type WorkerEntrypointConstructor = abstract new (...args: never[]) => WorkerEntrypointLike
-
-export interface GatewayMiddlewareHandler {
-  handle: (request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext) => Promise<Response>
-}
-
 export interface HandleGatewayRequestInput {
   request: Request
   context: GatewayMiddlewareContext
@@ -75,13 +65,3 @@ export const handleGatewayRequest = ({
   )
   return handler(request)
 }
-
-export const makeGatewayMiddleware = (
-  Base: WorkerEntrypointConstructor,
-): abstract new (...args: never[]) => WorkerEntrypointLike & GatewayMiddlewareHandler =>
-  class GatewayMiddleware extends Base {
-    // oxlint-disable-next-line typescript/promise-function-async -- WorkerEntrypoint.handle returns the WebHandler Promise directly.
-    public handle(request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext): Promise<Response> {
-      return handleGatewayRequest({ context, env: this.env, next, request })
-    }
-  }
