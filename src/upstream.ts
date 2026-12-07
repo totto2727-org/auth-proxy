@@ -151,10 +151,8 @@ export const UpstreamTransportFromGatewayNext = (
             cause,
             message: 'Cloudflare Gateway next() forwarding failed',
           }),
-        try: async () => {
-          const response = await continueToUpstream(forwarded)
-          return response
-        },
+        // oxlint-disable-next-line typescript/promise-function-async -- Effect.tryPromise consumes the Promise directly without redundant async/await.
+        try: () => continueToUpstream(forwarded),
       }).pipe(Effect.map((response) => HttpServerResponse.raw(response)))
     },
   })

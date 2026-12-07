@@ -1,8 +1,8 @@
 import { Array, Effect, Option, Redacted, String } from 'effect'
 
+import { secretConfig } from './config.ts'
 import { makeDomainProxyError, makeProxyDecision, matchesHostPattern, withInjectedHeader } from './proxy.ts'
 import type { ProxyHandler } from './proxy.ts'
-import { SecretStore } from './secrets.ts'
 import type { TursoDbTokenProviderShape } from './turso-token.ts'
 
 export const defaultTursoOrganizations: string[] = ['totto2727', 'totto2727-ai', 'totto2727-org']
@@ -68,8 +68,7 @@ export const makeTursoProxy = (config: TursoProxyConfig): ProxyHandler => {
       const host = String.toLowerCase(targetUrl.hostname)
       if (host === 'api.turso.tech') {
         return Effect.gen(function* () {
-          const secrets = yield* SecretStore
-          const apiToken = yield* secrets.get('TURSO_API_TOKEN')
+          const apiToken = yield* secretConfig('TURSO_API_TOKEN')
           return makeProxyDecision.Forward({
             headers: withInjectedHeader({
               headerName: 'authorization',

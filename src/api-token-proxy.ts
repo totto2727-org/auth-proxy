@@ -1,9 +1,9 @@
 import { Effect, Option, Predicate, Redacted, String } from 'effect'
 
+import { optionalSecretConfig, secretConfig } from './config.ts'
+import type { SecretName } from './config.ts'
 import { makeProxyDecision, matchesAnyHost, matchesAnyPathPrefix, withInjectedHeader } from './proxy.ts'
 import type { ProxyHandler, ProxyRequestContext } from './proxy.ts'
-import { SecretStore } from './secrets.ts'
-import type { SecretName } from './secrets.ts'
 
 export interface ApiTokenProxyConfig {
   name: string
@@ -22,13 +22,12 @@ const matchesMarker = (
   context: ProxyRequestContext,
   markerHeaderName: string | undefined,
   markerSecretName: SecretName | undefined,
-): Effect.Effect<boolean, never, SecretStore> => {
+): Effect.Effect<boolean> => {
   if (Predicate.isNullish(markerHeaderName) || Predicate.isNullish(markerSecretName)) {
     return Effect.succeed(true)
   }
   return Effect.gen(function* () {
-    const store = yield* SecretStore
-    const expected = yield* store.getOptional(markerSecretName)
+    const expected = yield* optionalSecretConfig(markerSecretName).pipe(Effect.orElseSucceed(() => Option.none()))
     if (Option.isNone(expected)) {
       return true
     }
@@ -50,8 +49,7 @@ export const makeApiTokenProxy = (config: ApiTokenProxyConfig): ProxyHandler => 
         if (!shouldInject) {
           return makeProxyDecision.Forward({ headers: context.request.headers })
         }
-        const store = yield* SecretStore
-        const secret = yield* store.get(config.secretName)
+        const secret = yield* secretConfig(config.secretName)
         const headers = withInjectedHeader({
           headerName,
           headers: context.request.headers,

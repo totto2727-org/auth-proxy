@@ -1,5 +1,5 @@
 import { Array, Context, Data, Effect, Layer, Match, String } from 'effect'
-import type { Option } from 'effect'
+import type { Config, Option } from 'effect'
 import { Headers, HttpServerResponse } from 'effect/http'
 import type { HttpServerRequest } from 'effect/http'
 
@@ -9,7 +9,6 @@ import {
   httpStatusInternalServerError,
   httpStatusServiceUnavailable,
 } from './http-status.ts'
-import type { SecretError, SecretStore } from './secrets.ts'
 import { UpstreamTransport } from './upstream.ts'
 import type { UpstreamError } from './upstream.ts'
 
@@ -26,11 +25,15 @@ export type DomainProxyError = Data.TaggedEnum<{
     message: string
     cause: unknown
   }
+  TursoAuthFailure: {
+    message: string
+    cause: unknown
+  }
 }>
 
 export const makeDomainProxyError = Data.taggedEnum<DomainProxyError>()
 
-export type ProxyError = DomainProxyError | SecretError | UpstreamError
+export type ProxyError = DomainProxyError | Config.ConfigError | UpstreamError
 
 export type ProxyDecision = Data.TaggedEnum<{
   Forward: {
@@ -53,7 +56,7 @@ export interface ProxyRequestContext {
 export interface ProxyHandler {
   name: string
   matches: (context: ProxyRequestContext) => boolean
-  authorize: (context: ProxyRequestContext) => Effect.Effect<ProxyDecision, ProxyError, SecretStore>
+  authorize: (context: ProxyRequestContext) => Effect.Effect<ProxyDecision, ProxyError>
 }
 
 export interface ProxyRegistryShape {
@@ -94,7 +97,7 @@ const errorResponse = (status: number, message: string): HttpServerResponse.Http
 export const executeProxy = (
   proxy: ProxyHandler,
   context: ProxyRequestContext,
-): Effect.Effect<HttpServerResponse.HttpServerResponse, never, SecretStore | UpstreamTransport> =>
+): Effect.Effect<HttpServerResponse.HttpServerResponse, never, UpstreamTransport> =>
   Effect.gen(function* () {
     const decision = yield* proxy.authorize(context)
     return yield* Match.value(decision).pipe(
@@ -114,13 +117,13 @@ export const executeProxy = (
     )
   }).pipe(
     Effect.catchTags({
+      ConfigError: () => Effect.succeed(errorResponse(httpStatusServiceUnavailable, 'Required secret is unavailable')),
       GitHubAppAuthFailure: () =>
         Effect.succeed(errorResponse(httpStatusBadGateway, 'GitHub App authentication failed')),
       ProxyConfigInvalid: () =>
         Effect.succeed(errorResponse(httpStatusInternalServerError, 'Proxy configuration error')),
       ProxyForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
-      SecretUnavailable: () =>
-        Effect.succeed(errorResponse(httpStatusServiceUnavailable, 'Required secret is unavailable')),
+      TursoAuthFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Turso authentication failed')),
       UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
     }),
   )

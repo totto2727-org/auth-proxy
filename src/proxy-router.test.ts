@@ -4,12 +4,12 @@ import { Effect, Layer, Option, Ref } from 'effect'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
+import { configProviderLayerFromWorkerEnv } from './config.ts'
 import { handleGatewayRequest } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyRoutes, ProxyRegistryLive } from './router.ts'
 import type { AuthProxyRuntimeConfig } from './router.ts'
-import { SecretStoreFromEnv } from './secrets.ts'
 import { TursoDbTokenProviderStatic } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
@@ -40,17 +40,15 @@ interface CapturedForward {
 type WebRequestHandler = (request: Request) => Promise<Response>
 
 const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
-  Effect.promise(async () => {
-    const response = await handler(request)
-    return response
-  })
+  // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the Promise directly.
+  Effect.promise(() => handler(request))
 
 const makeTestHandler = (
   config?: AuthProxyRuntimeConfig,
 ): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
-    const secretStoreLayer = SecretStoreFromEnv(testEnv)
+    const configLayer = configProviderLayerFromWorkerEnv(testEnv)
     const githubAppLayer = GitHubAppTokenProviderStatic('ghs_app_installation_token')
     const tursoTokenLayer = TursoDbTokenProviderStatic('turso_short_lived_jwt')
     const tokenProviders = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
@@ -78,8 +76,8 @@ const makeTestHandler = (
         }),
     })
     const routes = AuthProxyRoutes.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness binds test SecretStore, ProxyRegistry, and mock UpstreamTransport.
-      HttpRouter.provideRequest(Layer.mergeAll(secretStoreLayer, registryLayer, transportLayer)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness binds test ConfigProvider, ProxyRegistry, and mock UpstreamTransport.
+      HttpRouter.provideRequest(Layer.mergeAll(configLayer, registryLayer, transportLayer)),
     )
     const handler = HttpEffect.toWebHandler(
       Effect.gen(function* () {
@@ -370,27 +368,26 @@ describe('gateway middleware and coexistence', () => {
         method: 'POST',
       })
 
-      const response = yield* Effect.promise(async () => {
-        const res = await handleGatewayRequest({
-          context: dummyGatewayContext,
-          env: testEnv,
-          httpClientLayer: Layer.succeed(HttpClient.HttpClient, mockHttpClient),
-          next: async (forwardedRequest) => {
-            capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
-            capturedNext.bodyText = await forwardedRequest.text()
-            return new Response(responsePayload, {
-              headers: { 'content-type': 'application/json' },
-              status: httpStatusOk,
-            })
-          },
-          request,
-        })
-        return res
-      })
-      const responseText = yield* Effect.promise(async () => {
-        const text = await response.text()
-        return text
-      })
+      const response = yield* Effect.promise(
+        // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the GatewayMiddleware Promise directly.
+        () =>
+          handleGatewayRequest({
+            context: dummyGatewayContext,
+            env: testEnv,
+            httpClientLayer: Layer.succeed(HttpClient.HttpClient, mockHttpClient),
+            next: async (forwardedRequest) => {
+              capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
+              capturedNext.bodyText = await forwardedRequest.text()
+              return new Response(responsePayload, {
+                headers: { 'content-type': 'application/json' },
+                status: httpStatusOk,
+              })
+            },
+            request,
+          }),
+      )
+      // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes response.text() directly.
+      const responseText = yield* Effect.promise(() => response.text())
 
       expect(response.status).toBe(httpStatusOk)
       expect(responseText).toBe(responsePayload)

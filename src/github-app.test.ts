@@ -1,11 +1,10 @@
 import { describe, expect, it } from '@effect/vitest'
-import { Array, DateTime, Duration, Effect, Exit, Layer, Redacted, Ref, Result, String } from 'effect'
+import { Array, ConfigProvider, DateTime, Duration, Effect, Exit, Layer, Redacted, Ref, Result, String } from 'effect'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
-import { SecretStoreFromRecord } from './secrets.ts'
 
 const rsaModulusLength = 2048
 const rsaPublicExponent = new Uint8Array([1, 0, 1])
@@ -62,10 +61,8 @@ const decodeBase64UrlBytes = (segment: string): Uint8Array => {
 describe('github app jwt', () => {
   it.effect('signs a verifiable RS256 JWT with iss, iat, and exp claims', () =>
     Effect.gen(function* () {
-      const { privateKeyPem, publicKey } = yield* Effect.promise(async () => {
-        const pair = await generateTestRsaKeyPair()
-        return pair
-      })
+      // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the Promise directly.
+      const { privateKeyPem, publicKey } = yield* Effect.promise(() => generateTestRsaKeyPair())
       const jwt = yield* createGitHubAppJwt('123456', privateKeyPem, sampleNowMillis)
       const parts = String.split('.')(jwt)
 
@@ -75,16 +72,17 @@ describe('github app jwt', () => {
       const signingInput = `${headerPart}.${payloadPart}`
       const signatureBytes = decodeBase64UrlBytes(signaturePart)
 
-      const verified = yield* Effect.promise(async () => {
-        // oxlint-disable-next-line rules/no-raw-crypto -- Test verifies the generated RS256 signature with Web Crypto.
-        const ok = await globalThis.crypto.subtle.verify(
-          'RSASSA-PKCS1-v1_5',
-          publicKey,
-          new Uint8Array(signatureBytes),
-          textEncoder.encode(signingInput),
-        )
-        return ok
-      })
+      const verified = yield* Effect.promise(
+        // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the SubtleCrypto Promise directly.
+        () =>
+          // oxlint-disable-next-line rules/no-raw-crypto -- Test verifies the generated RS256 signature with Web Crypto.
+          globalThis.crypto.subtle.verify(
+            'RSASSA-PKCS1-v1_5',
+            publicKey,
+            new Uint8Array(signatureBytes),
+            textEncoder.encode(signingInput),
+          ),
+      )
       const payloadJson = new TextDecoder().decode(decodeBase64UrlBytes(payloadPart))
 
       expect(parts).toHaveLength(jwtPartsCount)
@@ -97,10 +95,8 @@ describe('github app jwt', () => {
 describe('github app dynamic installation lookup and cache', () => {
   it.effect('resolves owner -> installation_id dynamically, caches tokens, and blocks third-party owners', () =>
     Effect.gen(function* () {
-      const { privateKeyPem } = yield* Effect.promise(async () => {
-        const pair = await generateTestRsaKeyPair()
-        return pair
-      })
+      // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the Promise directly.
+      const { privateKeyPem } = yield* Effect.promise(() => generateTestRsaKeyPair())
       const tokenCalls = yield* Ref.make(initialCallCount)
       const capturedUrls = yield* Ref.make<string[]>([])
 
@@ -130,15 +126,16 @@ describe('github app dynamic installation lookup and cache', () => {
         }),
       )
 
-      const secretsLayer = SecretStoreFromRecord({
-        GITHUB_APP_ID: '999',
-        GITHUB_APP_PRIVATE_KEY: privateKeyPem,
-      })
+      const configLayer = ConfigProvider.layer(
+        ConfigProvider.fromEnvRecord({
+          GITHUB_APP_ID: '999',
+          GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+        }),
+      )
       const httpClientLayer = Layer.succeed(HttpClient.HttpClient, mockHttpClient)
-      const depsLayer = Layer.mergeAll(secretsLayer, httpClientLayer)
       const providerLayer = GitHubAppTokenProviderLive().pipe(
-        // oxlint-disable-next-line rules/no-effect-provide -- Test harness wires mock SecretStore and HttpClient into GitHubAppTokenProviderLive.
-        Layer.provide(depsLayer),
+        // oxlint-disable-next-line rules/no-effect-provide -- Test harness wires mock HttpClient into GitHubAppTokenProviderLive.
+        Layer.provide(httpClientLayer),
       )
 
       const result = yield* Effect.gen(function* () {
@@ -151,8 +148,8 @@ describe('github app dynamic installation lookup and cache', () => {
         const blocked = yield* Effect.exit(provider.getInstallationTokenForOwner('third-party-org'))
         return { blocked, first, second, third }
       }).pipe(
-        // oxlint-disable-next-line rules/no-effect-provide -- Test harness executes against the constructed provider layer.
-        Effect.provide(providerLayer),
+        // oxlint-disable-next-line rules/no-effect-provide -- Test harness executes against the constructed provider and ConfigProvider layers.
+        Effect.provide(Layer.mergeAll(configLayer, providerLayer)),
       )
 
       const finalTokenCalls = yield* Ref.get(tokenCalls)

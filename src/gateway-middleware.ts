@@ -1,12 +1,11 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Effect, Layer, Predicate } from 'effect'
+import { Effect, Layer } from 'effect'
 import { FetchHttpClient, HttpClient, HttpEffect, HttpRouter } from 'effect/http'
 
+import { configProviderLayerFromWorkerEnv, runtimeRoutingConfig } from './config.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { makeGraphQLNodeOwnerResolver } from './github-proxy.ts'
-import { AuthProxyRoutes, parseCsvList, ProxyRegistryLive } from './router.ts'
-import type { AuthProxyRuntimeConfig } from './router.ts'
-import { SecretStoreFromEnv } from './secrets.ts'
+import { AuthProxyRoutes, ProxyRegistryLive } from './router.ts'
 import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { UpstreamTransportFromGatewayNext } from './upstream.ts'
 
@@ -15,20 +14,6 @@ export interface WorkerEntrypointLike {
 }
 
 export type WorkerEntrypointConstructor = abstract new (...args: never[]) => WorkerEntrypointLike
-
-const readStringEnv = (env: Record<string, unknown>, key: string): string | undefined => {
-  const value = env[key]
-  return Predicate.isString(value) ? value : undefined
-}
-
-const configFromEnv = (env: Record<string, unknown>): AuthProxyRuntimeConfig => ({
-  githubAllowedOwners: parseCsvList(readStringEnv(env, 'GITHUB_ALLOWED_OWNERS')),
-  githubAllowedRepos: parseCsvList(readStringEnv(env, 'GITHUB_ALLOWED_REPOS')),
-  monidHosts: parseCsvList(readStringEnv(env, 'MONID_HOSTS')),
-  projektorHosts: parseCsvList(readStringEnv(env, 'PROJEKTOR_HOSTS')),
-  requireMarkerForBrowserTraffic: readStringEnv(env, 'REQUIRE_MARKER_FOR_BROWSER_TRAFFIC') === 'true',
-  tursoOrganizations: parseCsvList(readStringEnv(env, 'TURSO_ORGANIZATIONS')),
-})
 
 export interface GatewayMiddlewareHandler {
   handle: (request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext) => Promise<Response>
@@ -43,31 +28,32 @@ export interface HandleGatewayRequestInput {
 }
 
 // Cloudflare Gateway Forward invokes GatewayMiddleware.handle(request, context, next) directly.
-// This thin adapter bridges native Request/Response/next and Worker Secret env bindings into Effect HTTP.
-export const handleGatewayRequest = async ({
+// This thin adapter bridges native Request/Response/next and Worker env into Effect ConfigProvider + HttpRouter.
+// oxlint-disable-next-line typescript/promise-function-async -- Adapter returns the Effect HttpEffect.toWebHandler Promise directly.
+export const handleGatewayRequest = ({
   env,
   httpClientLayer = FetchHttpClient.layer,
   next,
   request,
 }: HandleGatewayRequestInput): Promise<Response> => {
-  const runtimeConfig = configFromEnv(env)
-  const secretStoreLayer = SecretStoreFromEnv(env)
-  const tokenDepsLayer = Layer.mergeAll(secretStoreLayer, httpClientLayer)
-  const githubAppLayer = GitHubAppTokenProviderLive({
-    allowedOwners: runtimeConfig.githubAllowedOwners,
-  }).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires SecretStore and HttpClient into GitHub App provider.
-    Layer.provide(tokenDepsLayer),
-  )
-  const tursoTokenLayer = TursoDbTokenProviderLive().pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires SecretStore and HttpClient into Turso DB token provider.
-    Layer.provide(tokenDepsLayer),
-  )
-  const tokenProvidersLayer = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
+  const configLayer = configProviderLayerFromWorkerEnv(env)
   const transportLayer = UpstreamTransportFromGatewayNext(next, request)
+  const rootLayer = Layer.mergeAll(configLayer, httpClientLayer)
   const handler = HttpEffect.toWebHandler(
     Effect.gen(function* () {
       const httpClient = yield* HttpClient.HttpClient
+      const runtimeConfig = yield* runtimeRoutingConfig
+      const githubAppLayer = GitHubAppTokenProviderLive({
+        allowedOwners: runtimeConfig.githubAllowedOwners,
+      }).pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires HttpClient into GitHub App provider.
+        Layer.provide(httpClientLayer),
+      )
+      const tursoTokenLayer = TursoDbTokenProviderLive().pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires HttpClient into Turso DB token provider.
+        Layer.provide(httpClientLayer),
+      )
+      const tokenProvidersLayer = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
       const registryLayer = ProxyRegistryLive({
         ...runtimeConfig,
         resolveGraphQLNodeOwner: makeGraphQLNodeOwnerResolver(httpClient),
@@ -75,31 +61,27 @@ export const handleGatewayRequest = async ({
         // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires token providers into ProxyRegistry.
         Layer.provide(tokenProvidersLayer),
       )
+      const requestLayer = Layer.mergeAll(configLayer, registryLayer, transportLayer)
       const routes = AuthProxyRoutes.pipe(
-        // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root provides request-scoped proxy services to HttpRouter.
-        HttpRouter.provideRequest(Layer.mergeAll(secretStoreLayer, registryLayer, transportLayer)),
+        // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root provides ConfigProvider, ProxyRegistry, and UpstreamTransport to HttpRouter.
+        HttpRouter.provideRequest(requestLayer),
       )
       const http = yield* HttpRouter.toHttpEffect(routes)
       return yield* http
     }).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root provides HttpClient for GraphQL node owner lookups.
-      Effect.provide(httpClientLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root provides ConfigProvider and HttpClient.
+      Effect.provide(rootLayer),
     ),
   )
-  const response = await handler(request)
-  return response
+  return handler(request)
 }
 
 export const makeGatewayMiddleware = (
   Base: WorkerEntrypointConstructor,
 ): abstract new (...args: never[]) => WorkerEntrypointLike & GatewayMiddlewareHandler =>
   class GatewayMiddleware extends Base {
-    public async handle(
-      request: Request,
-      context: GatewayMiddlewareContext,
-      next: GatewayMiddlewareNext,
-    ): Promise<Response> {
-      const response = await handleGatewayRequest({ context, env: this.env, next, request })
-      return response
+    // oxlint-disable-next-line typescript/promise-function-async -- WorkerEntrypoint.handle returns the WebHandler Promise directly.
+    public handle(request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext): Promise<Response> {
+      return handleGatewayRequest({ context, env: this.env, next, request })
     }
   }

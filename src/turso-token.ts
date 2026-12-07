@@ -11,12 +11,11 @@ import {
   String,
   SynchronizedRef,
 } from 'effect'
-import { HttpClient, HttpClientRequest } from 'effect/http'
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
-import { httpStatusMultipleChoices, httpStatusOk } from './http-status.ts'
+import { secretConfig } from './config.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
-import { SecretStore } from './secrets.ts'
 
 const tursoTokenExpirationParam = '1h'
 const tursoTokenTtlMillis = 3_600_000
@@ -26,7 +25,7 @@ const TursoTokenResponse = Schema.Struct({
   jwt: Schema.String,
 })
 
-const decodeTursoTokenJson = Schema.decodeEffect(Schema.fromJsonString(TursoTokenResponse))
+const decodeTursoTokenResponse = HttpClientResponse.schemaBodyJson(TursoTokenResponse)
 
 interface CachedTursoToken {
   token: Redacted.Redacted
@@ -49,7 +48,6 @@ interface RequestTursoTokenInput {
   apiBaseUrl: string
   org: string
   dbName: string
-  secrets: Context.Service.Shape<typeof SecretStore>
   httpClient: HttpClient.HttpClient
 }
 
@@ -58,14 +56,13 @@ const requestTursoDatabaseToken = ({
   dbName,
   httpClient,
   org,
-  secrets,
 }: RequestTursoTokenInput): Effect.Effect<CachedTursoToken, DomainProxyError> =>
   Effect.gen(function* () {
-    const apiToken = yield* secrets.get('TURSO_API_TOKEN').pipe(
+    const apiToken = yield* secretConfig('TURSO_API_TOKEN').pipe(
       Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
+        makeDomainProxyError.TursoAuthFailure({
           cause,
-          message: `Missing Turso API secret: ${cause.name}`,
+          message: 'Missing TURSO_API_TOKEN configuration',
         }),
       ),
     )
@@ -78,35 +75,13 @@ const requestTursoDatabaseToken = ({
         authorization: `Bearer ${Redacted.value(apiToken)}`,
       }),
     )
-    const response = yield* httpClient.execute(request).pipe(
+    const decoded = yield* httpClient.execute(request).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(decodeTursoTokenResponse),
       Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
+        makeDomainProxyError.TursoAuthFailure({
           cause,
-          message: `Failed to request Turso DB token for ${org}/${dbName}`,
-        }),
-      ),
-    )
-    if (response.status < httpStatusOk || response.status >= httpStatusMultipleChoices) {
-      return yield* Effect.fail(
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause: undefined,
-          message: `Turso token endpoint returned HTTP ${response.status} for ${org}/${dbName}`,
-        }),
-      )
-    }
-    const text = yield* response.text.pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Failed to read Turso DB token response body',
-        }),
-      ),
-    )
-    const decoded = yield* decodeTursoTokenJson(text).pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Invalid Turso DB token response payload',
+          message: `Failed to fetch and decode Turso DB token for ${org}/${dbName}`,
         }),
       ),
     )
@@ -119,11 +94,10 @@ const requestTursoDatabaseToken = ({
 
 export const TursoDbTokenProviderLive = (
   options?: TursoTokenClientOptions,
-): Layer.Layer<TursoDbTokenProvider, never, SecretStore | HttpClient.HttpClient> =>
+): Layer.Layer<TursoDbTokenProvider, never, HttpClient.HttpClient> =>
   Layer.effect(
     TursoDbTokenProvider,
     Effect.gen(function* () {
-      const secrets = yield* SecretStore
       const httpClient = yield* HttpClient.HttpClient
       const cacheRef = yield* SynchronizedRef.make<Record<string, CachedTursoToken>>(Record.empty())
       const apiBaseUrl = options?.apiBaseUrl ?? 'https://api.turso.tech'
@@ -137,7 +111,7 @@ export const TursoDbTokenProviderLive = (
             if (Option.isSome(existing) && existing.value.expiresAtMillis - tursoRefreshMarginMillis > nowMillis) {
               return [existing.value.token, currentMap] as const
             }
-            const fresh = yield* requestTursoDatabaseToken({ apiBaseUrl, dbName, httpClient, org, secrets })
+            const fresh = yield* requestTursoDatabaseToken({ apiBaseUrl, dbName, httpClient, org })
             return [fresh.token, Record.set(currentMap, key, fresh)] as const
           }),
         )

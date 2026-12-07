@@ -2,6 +2,7 @@ import { Array, Effect, Layer, Option, Predicate, String } from 'effect'
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 
 import { makeDefaultApiTokenProxies } from './api-token-proxy.ts'
+import { runtimeRoutingConfig } from './config.ts'
 import { GitHubAppTokenProvider } from './github-app.ts'
 import { defaultGitHubAllowedOwners } from './github-owner.ts'
 import { makeGitHubProxy } from './github-proxy.ts'
@@ -19,16 +20,6 @@ export interface AuthProxyRuntimeConfig {
   tursoOrganizations?: string[] | undefined
   requireMarkerForBrowserTraffic?: boolean | undefined
   resolveGraphQLNodeOwner?: GraphQLNodeOwnerResolver | undefined
-}
-
-export const parseCsvList = (raw: string | undefined): string[] | undefined => {
-  if (Predicate.isNullish(raw)) {
-    return undefined
-  }
-  const split = String.split(',')(raw)
-  const trimmed = Array.map(split, (item) => String.trim(item))
-  const items = Array.filter(trimmed, (item) => !String.isEmpty(item))
-  return Array.isReadonlyArrayEmpty(items) ? undefined : items
 }
 
 export const resolveTargetUrl = (request: HttpServerRequest.HttpServerRequest): Option.Option<URL> => {
@@ -53,28 +44,39 @@ export const resolveTargetUrl = (request: HttpServerRequest.HttpServerRequest): 
 }
 
 export const ProxyRegistryLive = (
-  config?: AuthProxyRuntimeConfig,
+  overrides?: AuthProxyRuntimeConfig,
 ): Layer.Layer<ProxyRegistry, never, GitHubAppTokenProvider | TursoDbTokenProvider> =>
   Layer.effect(
     ProxyRegistry,
     Effect.gen(function* () {
+      const fromConfig = yield* runtimeRoutingConfig.pipe(
+        Effect.orElseSucceed(() => ({
+          githubAllowedOwners: undefined,
+          githubAllowedRepos: undefined,
+          monidHosts: undefined,
+          projektorHosts: undefined,
+          requireMarkerForBrowserTraffic: false,
+          tursoOrganizations: undefined,
+        })),
+      )
       const appTokenProvider = yield* GitHubAppTokenProvider
       const tursoTokenProvider = yield* TursoDbTokenProvider
       const proxies = [
         makeGitHubProxy({
-          allowedOwners: config?.githubAllowedOwners ?? defaultGitHubAllowedOwners,
-          allowedRepos: config?.githubAllowedRepos,
+          allowedOwners: overrides?.githubAllowedOwners ?? fromConfig.githubAllowedOwners ?? defaultGitHubAllowedOwners,
+          allowedRepos: overrides?.githubAllowedRepos ?? fromConfig.githubAllowedRepos,
           appTokenProvider,
-          requireMarkerForBrowserTraffic: config?.requireMarkerForBrowserTraffic,
-          resolveGraphQLNodeOwner: config?.resolveGraphQLNodeOwner,
+          requireMarkerForBrowserTraffic:
+            overrides?.requireMarkerForBrowserTraffic ?? fromConfig.requireMarkerForBrowserTraffic,
+          resolveGraphQLNodeOwner: overrides?.resolveGraphQLNodeOwner,
         }),
         makeTursoProxy({
-          knownOrganizations: config?.tursoOrganizations,
+          knownOrganizations: overrides?.tursoOrganizations ?? fromConfig.tursoOrganizations,
           tokenProvider: tursoTokenProvider,
         }),
         ...makeDefaultApiTokenProxies({
-          monidHosts: config?.monidHosts,
-          projektorHosts: config?.projektorHosts,
+          monidHosts: overrides?.monidHosts ?? fromConfig.monidHosts,
+          projektorHosts: overrides?.projektorHosts ?? fromConfig.projektorHosts,
         }),
       ]
       return {

@@ -15,13 +15,12 @@ import {
   SynchronizedRef,
 } from 'effect'
 import { Base64 } from 'effect/encoding'
-import { HttpClient, HttpClientRequest } from 'effect/http'
+import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
+import { secretConfig } from './config.ts'
 import { defaultGitHubAllowedOwners, isAllowedGitHubOwner } from './github-owner.ts'
-import { httpStatusMultipleChoices, httpStatusOk } from './http-status.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
-import { SecretStore } from './secrets.ts'
 
 const jwtIssuedAtSkewSeconds = 60
 const jwtLifetimeSeconds = 540
@@ -57,8 +56,8 @@ const InstallationEntry = Schema.Struct({
 
 const InstallationsResponse = Schema.Array(InstallationEntry)
 
-const decodeInstallationTokenJson = Schema.decodeEffect(Schema.fromJsonString(InstallationTokenResponse))
-const decodeInstallationsJson = Schema.decodeEffect(Schema.fromJsonString(InstallationsResponse))
+const decodeInstallationTokenResponse = HttpClientResponse.schemaBodyJson(InstallationTokenResponse)
+const decodeInstallationsResponse = HttpClientResponse.schemaBodyJson(InstallationsResponse)
 
 interface CachedToken {
   token: Redacted.Redacted
@@ -201,18 +200,16 @@ const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyErr
     : Effect.succeed(DateTime.toEpochMillis(parsed.value))
 }
 
-const signCurrentAppJwt = (
-  secrets: Context.Service.Shape<typeof SecretStore>,
-): Effect.Effect<string, DomainProxyError> =>
+const signCurrentAppJwt = (): Effect.Effect<string, DomainProxyError> =>
   Effect.gen(function* () {
     const [appId, privateKey] = yield* Effect.all([
-      secrets.get('GITHUB_APP_ID'),
-      secrets.get('GITHUB_APP_PRIVATE_KEY'),
+      secretConfig('GITHUB_APP_ID'),
+      secretConfig('GITHUB_APP_PRIVATE_KEY'),
     ]).pipe(
       Effect.mapError((cause) =>
         makeDomainProxyError.GitHubAppAuthFailure({
           cause,
-          message: `Missing GitHub App secret: ${cause.name}`,
+          message: 'Missing GitHub App secret configuration',
         }),
       ),
     )
@@ -229,43 +226,20 @@ const githubAppHeaders = (jwt: string): Record<string, string> => ({
 
 const fetchInstallationsByOwner = (
   apiBaseUrl: string,
-  secrets: Context.Service.Shape<typeof SecretStore>,
   httpClient: HttpClient.HttpClient,
 ): Effect.Effect<InstallationsCache, DomainProxyError> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt(secrets)
+    const jwt = yield* signCurrentAppJwt()
     const request = HttpClientRequest.get(`${apiBaseUrl}/app/installations?per_page=100`).pipe(
       HttpClientRequest.setHeaders(githubAppHeaders(jwt)),
     )
-    const response = yield* httpClient.execute(request).pipe(
+    const decoded = yield* httpClient.execute(request).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(decodeInstallationsResponse),
       Effect.mapError((cause) =>
         makeDomainProxyError.GitHubAppAuthFailure({
           cause,
-          message: 'Failed to list GitHub App installations',
-        }),
-      ),
-    )
-    if (response.status < httpStatusOk || response.status >= httpStatusMultipleChoices) {
-      return yield* Effect.fail(
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause: undefined,
-          message: `GitHub App installations endpoint returned HTTP ${response.status}`,
-        }),
-      )
-    }
-    const text = yield* response.text.pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Failed to read GitHub App installations response body',
-        }),
-      ),
-    )
-    const decoded = yield* decodeInstallationsJson(text).pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Invalid GitHub App installations payload',
+          message: 'Failed to fetch and decode GitHub App installations',
         }),
       ),
     )
@@ -284,7 +258,6 @@ const fetchInstallationsByOwner = (
 interface RequestInstallationTokenInput {
   apiBaseUrl: string
   installationId: number
-  secrets: Context.Service.Shape<typeof SecretStore>
   httpClient: HttpClient.HttpClient
 }
 
@@ -292,41 +265,18 @@ const requestInstallationToken = ({
   apiBaseUrl,
   httpClient,
   installationId,
-  secrets,
 }: RequestInstallationTokenInput): Effect.Effect<CachedToken, DomainProxyError> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt(secrets)
+    const jwt = yield* signCurrentAppJwt()
     const endpoint = `${apiBaseUrl}/app/installations/${installationId}/access_tokens`
     const request = HttpClientRequest.post(endpoint).pipe(HttpClientRequest.setHeaders(githubAppHeaders(jwt)))
-    const response = yield* httpClient.execute(request).pipe(
+    const decoded = yield* httpClient.execute(request).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap(decodeInstallationTokenResponse),
       Effect.mapError((cause) =>
         makeDomainProxyError.GitHubAppAuthFailure({
           cause,
-          message: 'Failed to request GitHub App installation token',
-        }),
-      ),
-    )
-    if (response.status < httpStatusOk || response.status >= httpStatusMultipleChoices) {
-      return yield* Effect.fail(
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause: undefined,
-          message: `GitHub App installation token endpoint returned HTTP ${response.status}`,
-        }),
-      )
-    }
-    const text = yield* response.text.pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Failed to read GitHub App installation token response body',
-        }),
-      ),
-    )
-    const decoded = yield* decodeInstallationTokenJson(text).pipe(
-      Effect.mapError((cause) =>
-        makeDomainProxyError.GitHubAppAuthFailure({
-          cause,
-          message: 'Invalid GitHub App installation token payload',
+          message: 'Failed to fetch and decode GitHub App installation token',
         }),
       ),
     )
@@ -344,11 +294,10 @@ export interface GitHubAppClientOptions {
 
 export const GitHubAppTokenProviderLive = (
   options?: GitHubAppClientOptions,
-): Layer.Layer<GitHubAppTokenProvider, never, SecretStore | HttpClient.HttpClient> =>
+): Layer.Layer<GitHubAppTokenProvider, never, HttpClient.HttpClient> =>
   Layer.effect(
     GitHubAppTokenProvider,
     Effect.gen(function* () {
-      const secrets = yield* SecretStore
       const httpClient = yield* HttpClient.HttpClient
       const installationsRef = yield* SynchronizedRef.make<Option.Option<InstallationsCache>>(Option.none())
       const tokensRef = yield* SynchronizedRef.make<Record<string, CachedToken>>(Record.empty())
@@ -367,7 +316,7 @@ export const GitHubAppTokenProviderLive = (
                 return [cached.value, current] as const
               }
             }
-            const refreshed = yield* fetchInstallationsByOwner(apiBaseUrl, secrets, httpClient)
+            const refreshed = yield* fetchInstallationsByOwner(apiBaseUrl, httpClient)
             const found = Record.get(refreshed.byOwner, normalizedOwner)
             if (Option.isNone(found)) {
               return yield* Effect.fail(
@@ -397,7 +346,7 @@ export const GitHubAppTokenProviderLive = (
               return [existing.value.token, currentMap] as const
             }
             const installationId = yield* resolveInstallationId(normalizedOwner)
-            const fresh = yield* requestInstallationToken({ apiBaseUrl, httpClient, installationId, secrets })
+            const fresh = yield* requestInstallationToken({ apiBaseUrl, httpClient, installationId })
             return [fresh.token, Record.set(currentMap, normalizedOwner, fresh)] as const
           }),
         )
