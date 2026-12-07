@@ -58,6 +58,7 @@ export default Worker.make(
   {
     compatibility: { date: '2026-09-25', flags: ['nodejs_compat'] },
     main: import.meta.url,
+    name: 'auth-proxy',
     // oxlint-disable-next-line rules/no-empty-object -- Alchemy Worker options enable the default Vite bundler with an empty config object.
     vite: {},
   },
