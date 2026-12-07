@@ -9,7 +9,7 @@ import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyRoutes, ProxyRegistryLive } from './router.ts'
 import type { AuthProxyRuntimeConfig } from './router.ts'
-import { SecretStoreFromRawEnv } from './secrets.ts'
+import { SecretStoreFromEnv } from './secrets.ts'
 import { TursoDbTokenProviderStatic } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
@@ -19,21 +19,14 @@ const secondIndex = 1
 const httpsPort = 443
 const testSourcePort = 50_000
 
-const makeSecretsStoreBinding = (secretValue: string): { get: () => Promise<string> } => ({
-  get: async () => {
-    const resolved = await Promise.resolve(secretValue)
-    return resolved
-  },
-})
-
 const testEnv: Record<string, unknown> = {
-  AGENT_MARKER_TOKEN: makeSecretsStoreBinding('marker-secret-value'),
-  CLOUDFLARE_BROWSER_RUN_TOKEN: makeSecretsStoreBinding('cf-browser-token'),
-  CONTEXT7_API_KEY: makeSecretsStoreBinding('ctx7-token'),
-  GITHUB_READ_ALL_TOKEN: makeSecretsStoreBinding('ghp_read_all_token'),
-  MONID_API_KEY: makeSecretsStoreBinding('monid-token'),
-  PROJEKTOR_API_TOKEN: makeSecretsStoreBinding('projektor-token'),
-  TURSO_API_TOKEN: makeSecretsStoreBinding('turso-api-token'),
+  AGENT_MARKER_TOKEN: 'marker-secret-value',
+  CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
+  CONTEXT7_API_KEY: 'ctx7-token',
+  GITHUB_READ_ALL_TOKEN: 'ghp_read_all_token',
+  MONID_API_KEY: 'monid-token',
+  PROJEKTOR_API_TOKEN: 'projektor-token',
+  TURSO_API_TOKEN: 'turso-api-token',
 }
 
 interface CapturedForward {
@@ -57,7 +50,7 @@ const makeTestHandler = (
 ): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
-    const secretStoreLayer = SecretStoreFromRawEnv(testEnv)
+    const secretStoreLayer = SecretStoreFromEnv(testEnv)
     const githubAppLayer = GitHubAppTokenProviderStatic('ghs_app_installation_token')
     const tursoTokenLayer = TursoDbTokenProviderStatic('turso_short_lived_jwt')
     const tokenProviders = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
@@ -121,7 +114,7 @@ const dummyGatewayContext: GatewayMiddlewareContext = {
 }
 
 describe('api token and turso proxies', () => {
-  it.effect('injects Secrets Store tokens for API services and dynamic JWT for Turso HTTPS', () =>
+  it.effect('injects Worker Secrets for API services and dynamic JWT for Turso HTTPS', () =>
     Effect.gen(function* () {
       const { captured, handler } = yield* makeTestHandler()
       const cases: [string, string, string][] = [

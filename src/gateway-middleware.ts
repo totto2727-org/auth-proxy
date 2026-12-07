@@ -6,7 +6,7 @@ import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { makeGraphQLNodeOwnerResolver } from './github-proxy.ts'
 import { AuthProxyRoutes, parseCsvList, ProxyRegistryLive } from './router.ts'
 import type { AuthProxyRuntimeConfig } from './router.ts'
-import { SecretStoreFromRawEnv } from './secrets.ts'
+import { SecretStoreFromEnv } from './secrets.ts'
 import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { UpstreamTransportFromGatewayNext } from './upstream.ts'
 
@@ -43,7 +43,7 @@ export interface HandleGatewayRequestInput {
 }
 
 // Cloudflare Gateway Forward invokes GatewayMiddleware.handle(request, context, next) directly.
-// This thin adapter bridges native Request/Response/next and Secrets Store env bindings into Effect HTTP.
+// This thin adapter bridges native Request/Response/next and Worker Secret env bindings into Effect HTTP.
 export const handleGatewayRequest = async ({
   env,
   httpClientLayer = FetchHttpClient.layer,
@@ -51,16 +51,16 @@ export const handleGatewayRequest = async ({
   request,
 }: HandleGatewayRequestInput): Promise<Response> => {
   const runtimeConfig = configFromEnv(env)
-  const secretStoreLayer = SecretStoreFromRawEnv(env)
+  const secretStoreLayer = SecretStoreFromEnv(env)
   const tokenDepsLayer = Layer.mergeAll(secretStoreLayer, httpClientLayer)
   const githubAppLayer = GitHubAppTokenProviderLive({
     allowedOwners: runtimeConfig.githubAllowedOwners,
   }).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires Secrets Store and HttpClient into GitHub App provider.
+    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires SecretStore and HttpClient into GitHub App provider.
     Layer.provide(tokenDepsLayer),
   )
   const tursoTokenLayer = TursoDbTokenProviderLive().pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires Secrets Store and HttpClient into Turso DB token provider.
+    // oxlint-disable-next-line rules/no-effect-provide -- GatewayMiddleware composition root wires SecretStore and HttpClient into Turso DB token provider.
     Layer.provide(tokenDepsLayer),
   )
   const tokenProvidersLayer = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
