@@ -25,7 +25,7 @@ Worker name: `auth-proxy` (8 Worker Secrets bound as `secret_text`).
 
 ## Deployment (GitHub Actions + Alchemy)
 
-`.github/workflows/deploy.yml` runs `vp run deploy` (`ALCHEMY_STAGE=production alchemy deploy --stage production --yes --no-input`) after `CI` succeeds on `main` (or via `workflow_dispatch`), using Alchemy's encrypted Cloudflare state store (`Cloudflare.state()`).
+`.github/workflows/deploy.yml` runs `vp run deploy` (`ALCHEMY_STAGE=production alchemy deploy --stage production --yes --no-input`) on pushes to `main` (or via `workflow_dispatch`), using Alchemy's encrypted Cloudflare state store (`Cloudflare.state()`).
 
 Configure the GitHub `production` environment with:
 
