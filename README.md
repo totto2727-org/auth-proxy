@@ -36,6 +36,8 @@ Configure the GitHub `production` environment with:
   - `CLOUDFLARE_API_TOKEN` (Cloudflare Workers + Alchemy state permissions)
   - `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_READ_ALL_TOKEN`, `CLOUDFLARE_BROWSER_RUN_TOKEN`, `CONTEXT7_API_KEY`, `MONID_API_KEY`, `PROJEKTOR_API_TOKEN`, `TURSO_API_TOKEN`
 
+For step-by-step instructions on creating and registering the GitHub App and `GITHUB_READ_ALL_TOKEN`, see [docs/github-credentials.md](docs/github-credentials.md).
+
 ## Verification
 
 ```sh
