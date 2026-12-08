@@ -2,8 +2,8 @@
 
 This guide explains how to create and register the GitHub credentials required by `auth-proxy`:
 
-- `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` — used to mint short-lived installation tokens for write operations on allowed owners (`totto2727`, `totto2727-*` by default).
-- `GITHUB_READ_ALL_TOKEN` — used as a read-only fallback token for pure read requests (REST `GET`/`HEAD` and GraphQL queries).
+- `GH_APP_ID` (Variable) and `GH_APP_PRIVATE_KEY` (Secret) — used to mint short-lived installation tokens for write operations on allowed owners (`totto2727`, `totto2727-*` by default).
+- `GH_READ_ALL_TOKEN` (Secret) — used as a read-only fallback token for pure read requests (REST `GET`/`HEAD` and GraphQL queries).
 
 ## 1. Create the GitHub App
 
@@ -33,14 +33,14 @@ Click **Create GitHub App**.
 
 ## 3. Retrieve App ID, Generate Private Key, and Install on Target Accounts
 
-1. **Confirm App ID**: On the App's **General** page, copy the numeric **App ID**. You will register this value as `GITHUB_APP_ID`.
+1. **Confirm App ID**: On the App's **General** page, copy the numeric **App ID**. You will register this value as the `GH_APP_ID` environment variable.
 2. **Generate a Private Key (PEM)**: Scroll to **Private keys** and click **Generate a private key**. GitHub downloads a `.pem` file (PKCS#1 `-----BEGIN RSA PRIVATE KEY-----` format). `auth-proxy` accepts both PKCS#1 (`BEGIN RSA PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`) formats directly.
 3. **Install the App on target accounts/organizations**:
    - Open **Install App** from the left sidebar.
    - Install the App on each allowed owner account or organization, such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles` (matching `GITHUB_ALLOWED_OWNERS`).
    - **Do not register `installation_id`**: `auth-proxy` dynamically resolves `owner -> installation_id` via `GET /app/installations` and caches the mapping per owner, so no manual `installation_id` configuration is needed.
 
-## 4. Create `GITHUB_READ_ALL_TOKEN` for `totto2727-ai`
+## 4. Create `GH_READ_ALL_TOKEN` for `totto2727-ai`
 
 1. Sign in to GitHub as `totto2727-ai`.
 2. Open **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token**.
@@ -49,27 +49,31 @@ Click **Create GitHub App**.
    - **Expiration**: Choose an appropriate expiration period and schedule rotation before expiry.
    - **Repository access**: Select **All repositories**.
    - **Repository permissions**: Grant **Read-only** access only (for example `Contents: Read-only`, `Metadata: Read-only`, `Pull requests: Read-only`, `Issues: Read-only`, and `Actions: Read-only` if CI log reads are needed). Do **not** grant any write permissions.
-4. Click **Generate token** and copy the generated token value for `GITHUB_READ_ALL_TOKEN`.
+4. Click **Generate token** and copy the generated token value for `GH_READ_ALL_TOKEN`.
 
-## 5. Register Secrets in the GitHub `production` Environment
+## 5. Register Variables and Secrets in the GitHub `production` Environment
 
-Register the three secrets in `totto2727-org/auth-proxy` under **Settings -> Environments -> `production` -> Environment secrets**:
+> **Note**: GitHub Actions forbids secret names starting with `GITHUB_`, so `auth-proxy` uses the `GH_` prefix consistently. Because `GH_APP_ID` is not secret, register it as a plain environment **Variable** rather than a Secret.
 
-- `GITHUB_APP_ID`
-- `GITHUB_APP_PRIVATE_KEY`
-- `GITHUB_READ_ALL_TOKEN`
+In `totto2727-org/auth-proxy` under **Settings -> Environments -> `production`**:
 
-### Important: PEM Newline Handling for `GITHUB_APP_PRIVATE_KEY`
+- **Environment variables**:
+  - `GH_APP_ID`
+- **Environment secrets**:
+  - `GH_APP_PRIVATE_KEY`
+  - `GH_READ_ALL_TOKEN`
 
-`auth-proxy` parses `GITHUB_APP_PRIVATE_KEY` by splitting on actual newline characters (`\n`), **not** literal escaped `\n` sequences.
+### Important: PEM Newline Handling for `GH_APP_PRIVATE_KEY`
+
+`auth-proxy` parses `GH_APP_PRIVATE_KEY` by splitting on actual newline characters (`\n`), **not** literal escaped `\n` sequences.
 
 - **GitHub Web UI**: Paste the full multi-line contents of the downloaded `.pem` file verbatim (including the `-----BEGIN RSA PRIVATE KEY-----` and `-----END RSA PRIVATE KEY-----` lines and real line breaks). Do not collapse it onto a single line with `\n`.
 - **GitHub CLI (`gh`)** (recommended to preserve newlines exactly):
 
 ```sh
-gh secret set GITHUB_APP_ID --repo totto2727-org/auth-proxy --env production
-gh secret set GITHUB_APP_PRIVATE_KEY --repo totto2727-org/auth-proxy --env production < path/to/your-app.private-key.pem
-gh secret set GITHUB_READ_ALL_TOKEN --repo totto2727-org/auth-proxy --env production
+gh variable set GH_APP_ID --repo totto2727-org/auth-proxy --env production
+gh secret set GH_APP_PRIVATE_KEY --repo totto2727-org/auth-proxy --env production < path/to/your-app.private-key.pem
+gh secret set GH_READ_ALL_TOKEN --repo totto2727-org/auth-proxy --env production
 ```
 
 After registering all required `production` environment variables and secrets (see [README.md](../README.md#deployment-github-actions--alchemy)), trigger the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` via Alchemy.

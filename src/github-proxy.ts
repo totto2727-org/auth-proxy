@@ -218,7 +218,7 @@ const authorizeGitHttps = (
       Other: () => {
         if (isReadMethod(method)) {
           return Effect.gen(function* () {
-            const readToken = yield* secretConfig('GITHUB_READ_ALL_TOKEN')
+            const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
             return makeProxyDecision.Forward({
               headers: withInjectedHeader({
                 headerName: 'authorization',
@@ -256,7 +256,7 @@ const authorizeGitHttps = (
       },
       UploadPack: () =>
         Effect.gen(function* () {
-          const readToken = yield* secretConfig('GITHUB_READ_ALL_TOKEN')
+          const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
           return makeProxyDecision.Forward({
             headers: withInjectedHeader({
               headerName: 'authorization',
@@ -283,7 +283,7 @@ const resolveGraphQLMutationOwner = (
             if (Predicate.isNullish(config.resolveGraphQLNodeOwner)) {
               return Option.none<string>()
             }
-            const readToken = yield* secretConfig('GITHUB_READ_ALL_TOKEN')
+            const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
             return yield* config.resolveGraphQLNodeOwner(nodeId, readToken)
           }),
         Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
@@ -320,7 +320,7 @@ const authorizeGraphQL = (
     const classification = yield* classifyGraphQLPayload(bodyBytes)
     const token = yield* Match.value(classification).pipe(
       Match.tagsExhaustive({
-        PureReadQuery: () => secretConfig('GITHUB_READ_ALL_TOKEN'),
+        PureReadQuery: () => secretConfig('GH_READ_ALL_TOKEN'),
         RequiresAppToken: () =>
           Effect.gen(function* () {
             const owner = yield* resolveGraphQLMutationOwner(bodyBytes, config)
@@ -347,7 +347,7 @@ const authorizeRest = (
   const method = String.toUpperCase(context.request.method)
   if (isReadMethod(method)) {
     return Effect.gen(function* () {
-      const readToken = yield* secretConfig('GITHUB_READ_ALL_TOKEN')
+      const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
       return makeProxyDecision.Forward({
         headers: withInjectedHeader({
           headerName: 'authorization',

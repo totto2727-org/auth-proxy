@@ -128,8 +128,8 @@ describe('github app dynamic installation lookup and cache', () => {
 
       const configLayer = ConfigProvider.layer(
         ConfigProvider.fromEnvRecord({
-          GITHUB_APP_ID: '999',
-          GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+          GH_APP_ID: '999',
+          GH_APP_PRIVATE_KEY: privateKeyPem,
         }),
       )
       const httpClientLayer = Layer.succeed(HttpClient.HttpClient, mockHttpClient)

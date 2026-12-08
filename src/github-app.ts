@@ -17,7 +17,7 @@ import {
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
-import { secretConfig } from './config.ts'
+import { ghAppIdConfig, secretConfig } from './config.ts'
 import { defaultGitHubAllowedOwners, isAllowedGitHubOwner } from './github-owner.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
@@ -202,19 +202,16 @@ const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyErr
 
 const signCurrentAppJwt = (): Effect.Effect<string, DomainProxyError> =>
   Effect.gen(function* () {
-    const [appId, privateKey] = yield* Effect.all([
-      secretConfig('GITHUB_APP_ID'),
-      secretConfig('GITHUB_APP_PRIVATE_KEY'),
-    ]).pipe(
+    const [appId, privateKey] = yield* Effect.all([ghAppIdConfig, secretConfig('GH_APP_PRIVATE_KEY')]).pipe(
       Effect.mapError((cause) =>
         makeDomainProxyError.GitHubAppAuthFailure({
           cause,
-          message: 'Missing GitHub App secret configuration',
+          message: 'Missing GitHub App configuration',
         }),
       ),
     )
     const nowMillis = yield* Clock.currentTimeMillis
-    return yield* createGitHubAppJwt(Redacted.value(appId), Redacted.value(privateKey), nowMillis)
+    return yield* createGitHubAppJwt(appId, Redacted.value(privateKey), nowMillis)
   })
 
 const githubAppHeaders = (jwt: string): Record<string, string> => ({
