@@ -16,6 +16,7 @@ import {
 } from 'effect'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
+import { importPKCS8, SignJWT } from 'jose'
 
 import { ghAppIdConfig, secretConfig } from './config.ts'
 import { defaultGitHubAllowedOwners, isAllowedGitHubOwner } from './github-owner.ts'
@@ -35,7 +36,6 @@ const derLongTwoByteTag = 0x82
 const derSequenceTag = 0x30
 const derOctetStringTag = 0x04
 const zeroOffset = 0
-const textEncoder = new TextEncoder()
 
 // ASN.1 DER prefix for PKCS#8 PrivateKeyInfo version (0) + rsaEncryption OID (1.2.840.113549.1.1.1) + NULL.
 const pkcs8RsaHeaderBase64 = 'AgEAMA0GCSqGSIb3DQEBAQUA'
@@ -113,7 +113,7 @@ const wrapPkcs1InPkcs8 = (pkcs1Der: Uint8Array): Effect.Effect<Uint8Array, Domai
   return Effect.succeed(result)
 }
 
-const decodePemPrivateKey = (pem: string): Effect.Effect<Uint8Array, DomainProxyError> => {
+const toPkcs8Pem = (pem: string): Effect.Effect<string, DomainProxyError> => {
   const normalized = String.replaceAll('\r', '')(String.trim(pem))
   const isPkcs1 = String.includes('BEGIN RSA PRIVATE KEY')(normalized)
   const isPkcs8 = String.includes('BEGIN PRIVATE KEY')(normalized)
@@ -124,6 +124,9 @@ const decodePemPrivateKey = (pem: string): Effect.Effect<Uint8Array, DomainProxy
         message: 'Unsupported GitHub App private key PEM format',
       }),
     )
+  }
+  if (isPkcs8) {
+    return Effect.succeed(normalized)
   }
   const bodyLines = Array.filter(String.split('\n')(normalized), (line) => !String.startsWith('-----')(line))
   const base64Body = Array.join(bodyLines, '')
@@ -136,34 +139,24 @@ const decodePemPrivateKey = (pem: string): Effect.Effect<Uint8Array, DomainProxy
       }),
     )
   }
-  return isPkcs1 ? wrapPkcs1InPkcs8(decoded.success) : Effect.succeed(decoded.success)
+  return Effect.map(
+    wrapPkcs1InPkcs8(decoded.success),
+    (pkcs8Bytes) => `-----BEGIN PRIVATE KEY-----\n${Base64.encode(pkcs8Bytes)}\n-----END PRIVATE KEY-----`,
+  )
 }
 
-const encodeBase64Url = (input: string | Uint8Array): string => {
-  const encoded = Base64.encode(input)
-  return String.replaceAll('=', '')(String.replaceAll('/', '_')(String.replaceAll('+', '-')(encoded)))
-}
-
-const signRs256 = (pkcs8Bytes: Uint8Array, signingInput: string): Effect.Effect<Uint8Array, DomainProxyError> =>
+const signRs256Jwt = (pkcs8Pem: string, appId: string, nowSeconds: number): Effect.Effect<string, DomainProxyError> =>
   Effect.tryPromise({
     catch: (cause) => makeDomainProxyError.GitHubAppAuthFailure({ cause, message: 'Failed to sign GitHub App JWT' }),
     try: async () => {
-      const keyBuffer = new Uint8Array(pkcs8Bytes).buffer
-      // oxlint-disable-next-line rules/no-raw-crypto -- Web Crypto SubtleCrypto is required for RS256 JWT signing in Cloudflare Workers.
-      const cryptoKey = await globalThis.crypto.subtle.importKey(
-        'pkcs8',
-        keyBuffer,
-        { hash: 'SHA-256', name: 'RSASSA-PKCS1-v1_5' },
-        false,
-        ['sign'],
-      )
-      // oxlint-disable-next-line rules/no-raw-crypto -- Web Crypto SubtleCrypto is required for RS256 JWT signing in Cloudflare Workers.
-      const signed = await globalThis.crypto.subtle.sign(
-        'RSASSA-PKCS1-v1_5',
-        cryptoKey,
-        textEncoder.encode(signingInput),
-      )
-      return new Uint8Array(signed)
+      const privateKey = await importPKCS8(pkcs8Pem, 'RS256')
+      const jwt = await new SignJWT()
+        .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
+        .setIssuer(appId)
+        .setIssuedAt(nowSeconds - jwtIssuedAtSkewSeconds)
+        .setExpirationTime(nowSeconds + jwtLifetimeSeconds)
+        .sign(privateKey)
+      return jwt
     },
   })
 
@@ -173,19 +166,9 @@ export const createGitHubAppJwt = (
   nowMillis: number,
 ): Effect.Effect<string, DomainProxyError> =>
   Effect.gen(function* () {
-    const pkcs8Bytes = yield* decodePemPrivateKey(privateKeyPem)
+    const pkcs8Pem = yield* toPkcs8Pem(privateKeyPem)
     const nowSeconds = Math.floor(nowMillis / millisPerSecond)
-    const header = encodeBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-    const payload = encodeBase64Url(
-      JSON.stringify({
-        exp: nowSeconds + jwtLifetimeSeconds,
-        iat: nowSeconds - jwtIssuedAtSkewSeconds,
-        iss: appId,
-      }),
-    )
-    const signingInput = `${header}.${payload}`
-    const signature = yield* signRs256(pkcs8Bytes, signingInput)
-    return `${signingInput}.${encodeBase64Url(signature)}`
+    return yield* signRs256Jwt(pkcs8Pem, appId, nowSeconds)
   })
 
 const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyError> => {

@@ -33,10 +33,16 @@ export const createAuthProxyRuntime = (
 
   return {
     dispose: webHandler.dispose,
-    // oxlint-disable-next-line typescript/promise-function-async -- Adapter returns the Effect WebHandler Promise directly.
-    handleFetch: (request) => webHandler.handler(request),
-    // oxlint-disable-next-line typescript/promise-function-async -- Adapter returns the Effect WebHandler Promise directly.
-    handleGateway: (request, _context, next) =>
-      webHandler.handler(request, Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request))),
+    handleFetch: async (request) => {
+      const response = await webHandler.handler(request)
+      return response
+    },
+    handleGateway: async (request, _context, next) => {
+      const response = await webHandler.handler(
+        request,
+        Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)),
+      )
+      return response
+    },
   }
 }

@@ -204,6 +204,9 @@ importers:
       effect:
         specifier: ^4.2.0
         version: 4.2.0
+      jose:
+        specifier: ^6.3.0
+        version: 6.3.0
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20261117.1
@@ -1581,6 +1584,9 @@ packages:
     resolution: {integrity: sha512-0c3zcBRlWmcKhcIQWckzkYncJRv5HHB8O32wO/FcWL8DDXWDJgiEF6SX9ThbTv5h/eZ+xJK+VvDjjQ+cQJhp3Q==}
     engines: {node: '>= 4'}
 
+  jose@6.3.0:
+    resolution: {integrity: sha512-LlJZRLi7aBKfJWPFaikQ28HrxWWDU6a0j6zW0L/N+4rpZ5zdTWuf6QlBwGlsJufZuh/rajqt1Hx4JIZ6LaSqFg==}
+
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
@@ -2831,6 +2837,8 @@ snapshots:
   get-east-asian-width@1.7.0: {}
 
   ignore@7.0.17: {}
+
+  jose@6.3.0: {}
 
   js-tokens@4.0.0: {}
 

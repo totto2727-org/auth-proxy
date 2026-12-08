@@ -1,41 +1,23 @@
 import { describe, expect, layer } from '@effect/vitest'
-import {
-  Array,
-  ConfigProvider,
-  Context,
-  DateTime,
-  Duration,
-  Effect,
-  Exit,
-  Layer,
-  Redacted,
-  Ref,
-  Result,
-  String,
-} from 'effect'
-import { Base64 } from 'effect/encoding'
+import { Array, ConfigProvider, Context, DateTime, Duration, Effect, Exit, Layer, Redacted, Ref, String } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
+import { exportPKCS8, generateKeyPair, jwtVerify } from 'jose'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
 
-const rsaModulusLength = 2048
-const rsaPublicExponent = new Uint8Array([1, 0, 1])
 const jwtPartsCount = 3
 const sampleNowMillis = 1_700_000_000_000
+const expectedIssuedAtSeconds = 1_699_999_940
+const expectedExpiresAtSeconds = 1_700_000_540
 const halfHourMinutes = 30
 const oneHourMillis = 3_600_000
 const refreshAdvanceMinutes = 56
 const initialCallCount = 0
 const callIncrement = 1
 const expectedRefreshCallCount = 2
-const firstTokenIndex = 0
-const secondTokenIndex = 1
-const thirdTokenIndex = 2
 const httpStatusOk = 200
 const httpStatusCreated = 201
-const base64BlockSize = 4
-const textEncoder = new TextEncoder()
 
 const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
   Effect.promise(async () => {
@@ -43,53 +25,13 @@ const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
     return result
   })
 
-const verifyRsaSignature = async (
-  publicKey: CryptoKey,
-  signatureBytes: Uint8Array,
-  signingInput: string,
-): Promise<boolean> => {
-  // oxlint-disable-next-line rules/no-raw-crypto -- Test verifies the generated RS256 signature with Web Crypto.
-  const verified = await globalThis.crypto.subtle.verify(
-    'RSASSA-PKCS1-v1_5',
-    publicKey,
-    new Uint8Array(signatureBytes),
-    textEncoder.encode(signingInput),
-  )
-  return verified
-}
-
-const toPem = (label: string, der: Uint8Array): string =>
-  `-----BEGIN ${label}-----\n${Base64.encode(der)}\n-----END ${label}-----`
-
 const generateTestRsaKeyPair = async (): Promise<{
   privateKeyPem: string
   publicKey: CryptoKey
 }> => {
-  // oxlint-disable-next-line rules/no-raw-crypto -- Test generates an ephemeral RSA keypair to verify RS256 JWT signatures.
-  const pair = await globalThis.crypto.subtle.generateKey(
-    {
-      hash: 'SHA-256',
-      modulusLength: rsaModulusLength,
-      name: 'RSASSA-PKCS1-v1_5',
-      publicExponent: rsaPublicExponent,
-    },
-    true,
-    ['sign', 'verify'],
-  )
-  // oxlint-disable-next-line rules/no-raw-crypto -- Test exports generated PKCS#8 private key to PEM.
-  const pkcs8 = new Uint8Array(await globalThis.crypto.subtle.exportKey('pkcs8', pair.privateKey))
-  return {
-    privateKeyPem: toPem('PRIVATE KEY', pkcs8),
-    publicKey: pair.publicKey,
-  }
-}
-
-const decodeBase64UrlBytes = (segment: string): Uint8Array => {
-  const remainder = segment.length % base64BlockSize
-  const padding = remainder === initialCallCount ? '' : '='.repeat(base64BlockSize - remainder)
-  const standard = String.replaceAll('_', '/')(String.replaceAll('-', '+')(`${segment}${padding}`))
-  const decoded = Base64.decode(standard)
-  return Result.isSuccess(decoded) ? decoded.success : new Uint8Array(initialCallCount)
+  const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true })
+  const privateKeyPem = await exportPKCS8(privateKey)
+  return { privateKeyPem, publicKey }
 }
 
 describe('github app jwt', () => {
@@ -100,21 +42,19 @@ describe('github app jwt', () => {
         const jwt = yield* createGitHubAppJwt('123456', privateKeyPem, sampleNowMillis)
         const parts = String.split('.')(jwt)
 
-        const headerPart = parts[firstTokenIndex]
-        const payloadPart = parts[secondTokenIndex] ?? ''
-        const signaturePart = parts[thirdTokenIndex] ?? ''
-        const signingInput = `${headerPart}.${payloadPart}`
-        const signatureBytes = decodeBase64UrlBytes(signaturePart)
-
         const verified = yield* runPromise(async () => {
-          const result = await verifyRsaSignature(publicKey, signatureBytes, signingInput)
+          const result = await jwtVerify(jwt, publicKey, {
+            algorithms: ['RS256'],
+            currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampleNowMillis)),
+          })
           return result
         })
-        const payloadJson = new TextDecoder().decode(decodeBase64UrlBytes(payloadPart))
 
         expect(parts).toHaveLength(jwtPartsCount)
-        expect(verified).toBe(true)
-        expect(String.includes('"iss":"123456"')(payloadJson)).toBe(true)
+        expect(verified.protectedHeader.alg).toBe('RS256')
+        expect(verified.payload.iss).toBe('123456')
+        expect(verified.payload.iat).toBe(expectedIssuedAtSeconds)
+        expect(verified.payload.exp).toBe(expectedExpiresAtSeconds)
       }),
     )
   })
