@@ -1,30 +1,21 @@
 import { Array, Data, Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
 import { Base64 } from 'effect/encoding'
-import { HttpBody, HttpClientRequest, HttpClientResponse } from 'effect/http'
-import type { HttpClient } from 'effect/http'
+import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
-import { optionalSecretConfig, secretConfig } from './config.ts'
-import type { GitHubAppTokenProviderShape } from './github-app.ts'
-import { isAllowedGitHubOwner } from './github-owner.ts'
+import { secretConfig } from './config.ts'
+import { GitHubAppTokenProvider } from './github-app.ts'
+import { defaultGitHubAllowedOwners, isAllowedGitHubOwner } from './github-owner.ts'
 import { classifyGraphQLPayload, extractGraphQLTargetHint } from './graphql.ts'
 import { makeDomainProxyError, makeProxyDecision, withInjectedHeader } from './proxy.ts'
-import type { DomainProxyError, ProxyDecision, ProxyError, ProxyHandler, ProxyRequestContext } from './proxy.ts'
+import type { ProxyDecision, ProxyError, ProxyHandler, ProxyRequestContext } from './proxy.ts'
 
-export type GraphQLNodeOwnerResolver = (
-  nodeId: string,
-  readToken: Redacted.Redacted,
-) => Effect.Effect<Option.Option<string>, DomainProxyError>
-
-export interface GitHubProxyConfig {
-  allowedOwners: string[]
-  allowedRepos?: string[] | undefined
-  markerHeaderName?: string | undefined
-  requireMarkerForBrowserTraffic?: boolean | undefined
-  appTokenProvider: GitHubAppTokenProviderShape
-  resolveGraphQLNodeOwner?: GraphQLNodeOwnerResolver | undefined
+export interface GitHubProxyOptions {
+  allowedOwners?: string[] | undefined
+  apiBaseUrl?: string | undefined
 }
 
 const githubHosts: string[] = ['github.com', 'api.github.com', 'uploads.github.com']
+const stripAuthorizationHeaders: string[] = ['authorization']
 const firstSegmentIndex = 0
 const secondSegmentIndex = 1
 const thirdSegmentIndex = 2
@@ -61,27 +52,30 @@ const NodeOwnerPayload = Schema.Struct({
 
 const decodeNodeOwnerResponse = HttpClientResponse.schemaBodyJson(NodeOwnerPayload)
 
-export const makeGraphQLNodeOwnerResolver =
-  (httpClient: HttpClient.HttpClient, apiBaseUrl = 'https://api.github.com'): GraphQLNodeOwnerResolver =>
-  (nodeId, readToken) =>
-    Effect.gen(function* () {
-      const body = JSON.stringify({ query: resolveNodeOwnerQuery, variables: { id: nodeId } })
-      const request = HttpClientRequest.post(`${apiBaseUrl}/graphql`).pipe(
-        HttpClientRequest.setHeaders({
-          accept: 'application/vnd.github+json',
-          authorization: `Bearer ${Redacted.value(readToken)}`,
-          'content-type': 'application/json',
-          'user-agent': 'totto2727-auth-proxy',
-        }),
-        HttpClientRequest.setBody(HttpBody.text(body, 'application/json')),
-      )
-      const decodedOption = yield* httpClient
-        .execute(request)
-        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeNodeOwnerResponse), Effect.option)
-      const node = Option.isSome(decodedOption) ? decodedOption.value.data?.node : undefined
-      const resolved = node?.repository?.owner.login ?? node?.owner?.login ?? node?.login
-      return Predicate.isString(resolved) && !String.isEmpty(resolved) ? Option.some(resolved) : Option.none()
-    })
+const resolveGraphQLNodeOwner = (
+  nodeId: string,
+  readToken: Redacted.Redacted,
+  apiBaseUrl: string,
+): Effect.Effect<Option.Option<string>, never, HttpClient.HttpClient> =>
+  Effect.gen(function* () {
+    const httpClient = yield* HttpClient.HttpClient
+    const body = JSON.stringify({ query: resolveNodeOwnerQuery, variables: { id: nodeId } })
+    const request = HttpClientRequest.post(`${apiBaseUrl}/graphql`).pipe(
+      HttpClientRequest.setHeaders({
+        accept: 'application/vnd.github+json',
+        authorization: `Bearer ${Redacted.value(readToken)}`,
+        'content-type': 'application/json',
+        'user-agent': 'totto2727-auth-proxy',
+      }),
+      HttpClientRequest.setBody(HttpBody.text(body, 'application/json')),
+    )
+    const decodedOption = yield* httpClient
+      .execute(request)
+      .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeNodeOwnerResponse), Effect.option)
+    const node = Option.isSome(decodedOption) ? decodedOption.value.data?.node : undefined
+    const resolved = node?.repository?.owner.login ?? node?.owner?.login ?? node?.login
+    return Predicate.isString(resolved) && !String.isEmpty(resolved) ? Option.some(resolved) : Option.none()
+  })
 
 const isReadMethod = (method: string): boolean => method === 'GET' || method === 'HEAD'
 
@@ -91,18 +85,7 @@ const isWriteMethod = (method: string): boolean =>
 const pathSegments = (pathname: string): string[] =>
   Array.filter(String.split('/')(pathname), (segment) => !String.isEmpty(segment))
 
-const isAllowedOwnerOrRepo = (owner: string, repo: Option.Option<string>, config: GitHubProxyConfig): boolean => {
-  if (isAllowedGitHubOwner(owner, config.allowedOwners)) {
-    return true
-  }
-  if (Option.isSome(repo) && Predicate.isNotNullish(config.allowedRepos)) {
-    const fullName = `${String.toLowerCase(owner)}/${String.toLowerCase(repo.value)}`
-    return Array.some(config.allowedRepos, (allowed) => String.toLowerCase(allowed) === fullName)
-  }
-  return false
-}
-
-const extractAllowedRestWriteOwner = (pathname: string, config: GitHubProxyConfig): Option.Option<string> => {
+const extractAllowedRestWriteOwner = (pathname: string, allowedOwners: string[]): Option.Option<string> => {
   const segments = pathSegments(pathname)
   const first = Array.get(segments, firstSegmentIndex)
   const second = Array.get(segments, secondSegmentIndex)
@@ -111,12 +94,12 @@ const extractAllowedRestWriteOwner = (pathname: string, config: GitHubProxyConfi
   }
   if (first.value === 'repos') {
     const third = Array.get(segments, thirdSegmentIndex)
-    return Option.isSome(third) && isAllowedOwnerOrRepo(second.value, third, config)
+    return Option.isSome(third) && isAllowedGitHubOwner(second.value, allowedOwners)
       ? Option.some(second.value)
       : Option.none()
   }
   if (first.value === 'orgs') {
-    return isAllowedOwnerOrRepo(second.value, Option.none(), config) ? Option.some(second.value) : Option.none()
+    return isAllowedGitHubOwner(second.value, allowedOwners) ? Option.some(second.value) : Option.none()
   }
   return Option.none()
 }
@@ -167,51 +150,10 @@ const basicAuthHeader = (token: Redacted.Redacted): string =>
 
 const bearerAuthHeader = (token: Redacted.Redacted): string => `Bearer ${Redacted.value(token)}`
 
-const isAutomatedClientRequest = (context: ProxyRequestContext): boolean => {
-  const userAgent = String.toLowerCase(context.request.headers['user-agent'] ?? '')
-  return (
-    String.startsWith('git/')(userAgent) ||
-    String.startsWith('github cli')(userAgent) ||
-    String.startsWith('gh/')(userAgent) ||
-    Predicate.isNotNullish(context.request.headers['authorization'])
-  )
-}
-
-const shouldBypassForHumanBrowser = (
-  context: ProxyRequestContext,
-  config: GitHubProxyConfig,
-): Effect.Effect<boolean> => {
-  if (config.requireMarkerForBrowserTraffic !== true) {
-    return Effect.succeed(false)
-  }
-  return Effect.gen(function* () {
-    const marker = yield* optionalSecretConfig('AGENT_MARKER_TOKEN').pipe(Effect.orElseSucceed(() => Option.none()))
-    if (Option.isNone(marker)) {
-      return false
-    }
-    const markerValue = Redacted.value(marker.value)
-    const headerName = String.toLowerCase(config.markerHeaderName ?? 'x-auth-proxy-marker')
-    if (context.request.headers[headerName] === markerValue) {
-      return false
-    }
-    const authHeader = context.request.headers['authorization'] ?? ''
-    if (String.includes(markerValue)(authHeader)) {
-      return false
-    }
-    return !isAutomatedClientRequest(context)
-  })
-}
-
-const stripAgentMarker = (config: GitHubProxyConfig): string[] => {
-  const markerHeader = String.toLowerCase(config.markerHeaderName ?? 'x-auth-proxy-marker')
-  return ['authorization', markerHeader]
-}
-
 const authorizeGitHttps = (
   context: ProxyRequestContext,
-  config: GitHubProxyConfig,
-  headersToStrip: string[],
-): Effect.Effect<ProxyDecision, ProxyError> => {
+  allowedOwners: string[],
+): Effect.Effect<ProxyDecision, ProxyError, GitHubAppTokenProvider> => {
   const method = String.toUpperCase(context.request.method)
   return Match.value(classifyGitHttps(method, context.targetUrl)).pipe(
     Match.tagsExhaustive({
@@ -224,7 +166,7 @@ const authorizeGitHttps = (
                 headerName: 'authorization',
                 headers: context.request.headers,
                 headerValue: basicAuthHeader(readToken),
-                stripHeaders: headersToStrip,
+                stripHeaders: stripAuthorizationHeaders,
               }),
             })
           })
@@ -235,24 +177,26 @@ const authorizeGitHttps = (
           }),
         )
       },
-      ReceivePack: ({ owner, repo }) => {
-        if (!isAllowedOwnerOrRepo(owner, Option.some(repo), config)) {
+      ReceivePack: ({ owner }) => {
+        if (!isAllowedGitHubOwner(owner, allowedOwners)) {
           return Effect.fail(
             makeDomainProxyError.ProxyForbidden({
               reason: `git-receive-pack to external owner ${owner} is blocked`,
             }),
           )
         }
-        return Effect.map(config.appTokenProvider.getInstallationTokenForOwner(owner), (appToken) =>
-          makeProxyDecision.Forward({
+        return Effect.gen(function* () {
+          const appTokenProvider = yield* GitHubAppTokenProvider
+          const appToken = yield* appTokenProvider.getInstallationTokenForOwner(owner)
+          return makeProxyDecision.Forward({
             headers: withInjectedHeader({
               headerName: 'authorization',
               headers: context.request.headers,
               headerValue: basicAuthHeader(appToken),
-              stripHeaders: headersToStrip,
+              stripHeaders: stripAuthorizationHeaders,
             }),
-          }),
-        )
+          })
+        })
       },
       UploadPack: () =>
         Effect.gen(function* () {
@@ -262,7 +206,7 @@ const authorizeGitHttps = (
               headerName: 'authorization',
               headers: context.request.headers,
               headerValue: basicAuthHeader(readToken),
-              stripHeaders: headersToStrip,
+              stripHeaders: stripAuthorizationHeaders,
             }),
           })
         }),
@@ -272,19 +216,17 @@ const authorizeGitHttps = (
 
 const resolveGraphQLMutationOwner = (
   bodyBytes: Uint8Array,
-  config: GitHubProxyConfig,
-): Effect.Effect<string, ProxyError> =>
+  allowedOwners: string[],
+  apiBaseUrl: string,
+): Effect.Effect<string, ProxyError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const hint = yield* extractGraphQLTargetHint(bodyBytes)
     const resolvedOwner = yield* Match.value(hint).pipe(
       Match.tagsExhaustive({
         NodeId: ({ nodeId }) =>
           Effect.gen(function* () {
-            if (Predicate.isNullish(config.resolveGraphQLNodeOwner)) {
-              return Option.none<string>()
-            }
             const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
-            return yield* config.resolveGraphQLNodeOwner(nodeId, readToken)
+            return yield* resolveGraphQLNodeOwner(nodeId, readToken, apiBaseUrl)
           }),
         Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
         Unknown: () => Effect.succeed(Option.none<string>()),
@@ -297,7 +239,7 @@ const resolveGraphQLMutationOwner = (
         }),
       )
     }
-    if (!isAllowedGitHubOwner(resolvedOwner.value, config.allowedOwners)) {
+    if (!isAllowedGitHubOwner(resolvedOwner.value, allowedOwners)) {
       return yield* Effect.fail(
         makeDomainProxyError.ProxyForbidden({
           reason: `GitHub GraphQL mutation to external owner ${resolvedOwner.value} is blocked`,
@@ -309,9 +251,9 @@ const resolveGraphQLMutationOwner = (
 
 const authorizeGraphQL = (
   context: ProxyRequestContext,
-  config: GitHubProxyConfig,
-  headersToStrip: string[],
-): Effect.Effect<ProxyDecision, ProxyError> =>
+  allowedOwners: string[],
+  apiBaseUrl: string,
+): Effect.Effect<ProxyDecision, ProxyError, GitHubAppTokenProvider | HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const rawBuffer = yield* context.request.arrayBuffer.pipe(
       Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength)),
@@ -323,8 +265,9 @@ const authorizeGraphQL = (
         PureReadQuery: () => secretConfig('GH_READ_ALL_TOKEN'),
         RequiresAppToken: () =>
           Effect.gen(function* () {
-            const owner = yield* resolveGraphQLMutationOwner(bodyBytes, config)
-            return yield* config.appTokenProvider.getInstallationTokenForOwner(owner)
+            const owner = yield* resolveGraphQLMutationOwner(bodyBytes, allowedOwners, apiBaseUrl)
+            const appTokenProvider = yield* GitHubAppTokenProvider
+            return yield* appTokenProvider.getInstallationTokenForOwner(owner)
           }),
       }),
     )
@@ -334,16 +277,15 @@ const authorizeGraphQL = (
         headerName: 'authorization',
         headers: context.request.headers,
         headerValue: bearerAuthHeader(token),
-        stripHeaders: headersToStrip,
+        stripHeaders: stripAuthorizationHeaders,
       }),
     })
   })
 
 const authorizeRest = (
   context: ProxyRequestContext,
-  config: GitHubProxyConfig,
-  headersToStrip: string[],
-): Effect.Effect<ProxyDecision, ProxyError> => {
+  allowedOwners: string[],
+): Effect.Effect<ProxyDecision, ProxyError, GitHubAppTokenProvider> => {
   const method = String.toUpperCase(context.request.method)
   if (isReadMethod(method)) {
     return Effect.gen(function* () {
@@ -353,13 +295,13 @@ const authorizeRest = (
           headerName: 'authorization',
           headers: context.request.headers,
           headerValue: bearerAuthHeader(readToken),
-          stripHeaders: headersToStrip,
+          stripHeaders: stripAuthorizationHeaders,
         }),
       })
     })
   }
   if (isWriteMethod(method)) {
-    const targetOwner = extractAllowedRestWriteOwner(context.targetUrl.pathname, config)
+    const targetOwner = extractAllowedRestWriteOwner(context.targetUrl.pathname, allowedOwners)
     if (Option.isNone(targetOwner)) {
       return Effect.fail(
         makeDomainProxyError.ProxyForbidden({
@@ -367,16 +309,18 @@ const authorizeRest = (
         }),
       )
     }
-    return Effect.map(config.appTokenProvider.getInstallationTokenForOwner(targetOwner.value), (appToken) =>
-      makeProxyDecision.Forward({
+    return Effect.gen(function* () {
+      const appTokenProvider = yield* GitHubAppTokenProvider
+      const appToken = yield* appTokenProvider.getInstallationTokenForOwner(targetOwner.value)
+      return makeProxyDecision.Forward({
         headers: withInjectedHeader({
           headerName: 'authorization',
           headers: context.request.headers,
           headerValue: bearerAuthHeader(appToken),
-          stripHeaders: headersToStrip,
+          stripHeaders: stripAuthorizationHeaders,
         }),
-      }),
-    )
+      })
+    })
   }
   return Effect.fail(
     makeDomainProxyError.ProxyForbidden({
@@ -385,27 +329,30 @@ const authorizeRest = (
   )
 }
 
-export const makeGitHubProxy = (config: GitHubProxyConfig): ProxyHandler => ({
-  authorize: (context) =>
-    Effect.gen(function* () {
-      const host = String.toLowerCase(context.targetUrl.hostname)
-      const method = String.toUpperCase(context.request.method)
-      const headersToStrip = stripAgentMarker(config)
+export const makeGitHubProxy = (
+  options?: GitHubProxyOptions,
+): ProxyHandler<GitHubAppTokenProvider | HttpClient.HttpClient> => {
+  const allowedOwners = options?.allowedOwners ?? defaultGitHubAllowedOwners
+  const apiBaseUrl = options?.apiBaseUrl ?? 'https://api.github.com'
 
-      if (yield* shouldBypassForHumanBrowser(context, config)) {
-        return makeProxyDecision.Forward({ headers: context.request.headers })
-      }
-      if (host === 'github.com') {
-        return yield* authorizeGitHttps(context, config, headersToStrip)
-      }
-      if (host === 'api.github.com' && method === 'POST' && context.targetUrl.pathname === '/graphql') {
-        return yield* authorizeGraphQL(context, config, headersToStrip)
-      }
-      return yield* authorizeRest(context, config, headersToStrip)
-    }),
-  matches: ({ targetUrl }) => {
-    const host = String.toLowerCase(targetUrl.hostname)
-    return Array.some(githubHosts, (allowed) => allowed === host)
-  },
-  name: 'github',
-})
+  return {
+    authorize: (context) =>
+      Effect.gen(function* () {
+        const host = String.toLowerCase(context.targetUrl.hostname)
+        const method = String.toUpperCase(context.request.method)
+
+        if (host === 'github.com') {
+          return yield* authorizeGitHttps(context, allowedOwners)
+        }
+        if (host === 'api.github.com' && method === 'POST' && context.targetUrl.pathname === '/graphql') {
+          return yield* authorizeGraphQL(context, allowedOwners, apiBaseUrl)
+        }
+        return yield* authorizeRest(context, allowedOwners)
+      }),
+    matches: ({ targetUrl }) => {
+      const host = String.toLowerCase(targetUrl.hostname)
+      return Array.some(githubHosts, (allowed) => allowed === host)
+    },
+    name: 'github',
+  }
+}

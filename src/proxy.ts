@@ -1,5 +1,5 @@
-import { Array, Context, Data, Effect, Layer, Match, String } from 'effect'
-import type { Config, Option } from 'effect'
+import { Array, Data, Effect, Match, String } from 'effect'
+import type { Config } from 'effect'
 import { Headers, HttpServerResponse } from 'effect/http'
 import type { HttpServerRequest } from 'effect/http'
 
@@ -53,24 +53,11 @@ export interface ProxyRequestContext {
   targetUrl: URL
 }
 
-export interface ProxyHandler {
+export interface ProxyHandler<R = never> {
   name: string
   matches: (context: ProxyRequestContext) => boolean
-  authorize: (context: ProxyRequestContext) => Effect.Effect<ProxyDecision, ProxyError>
+  authorize: (context: ProxyRequestContext) => Effect.Effect<ProxyDecision, ProxyError, R>
 }
-
-export interface ProxyRegistryShape {
-  proxies: ProxyHandler[]
-  match: (context: ProxyRequestContext) => Option.Option<ProxyHandler>
-}
-
-export class ProxyRegistry extends Context.Service<ProxyRegistry, ProxyRegistryShape>()('auth-proxy/ProxyRegistry') {}
-
-export const makeProxyRegistry = (proxies: ProxyHandler[]): Layer.Layer<ProxyRegistry> =>
-  Layer.succeed(ProxyRegistry, {
-    match: (context) => Array.findFirst(proxies, (proxy) => proxy.matches(context)),
-    proxies,
-  })
 
 export const matchesHostPattern = (hostname: string, pattern: string): boolean => {
   const normalizedHost = String.toLowerCase(hostname)
@@ -94,10 +81,10 @@ const errorResponse = (status: number, message: string): HttpServerResponse.Http
     status,
   })
 
-export const executeProxy = (
-  proxy: ProxyHandler,
+export const executeProxy = <R>(
+  proxy: ProxyHandler<R>,
   context: ProxyRequestContext,
-): Effect.Effect<HttpServerResponse.HttpServerResponse, never, UpstreamTransport> =>
+): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | UpstreamTransport> =>
   Effect.gen(function* () {
     const decision = yield* proxy.authorize(context)
     return yield* Match.value(decision).pipe(

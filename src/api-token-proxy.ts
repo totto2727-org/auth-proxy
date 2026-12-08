@@ -1,9 +1,9 @@
-import { Effect, Option, Predicate, Redacted, String } from 'effect'
+import { Effect, Predicate, Redacted, String } from 'effect'
 
-import { optionalSecretConfig, secretConfig } from './config.ts'
+import { secretConfig } from './config.ts'
 import type { SecretName } from './config.ts'
 import { makeProxyDecision, matchesAnyHost, matchesAnyPathPrefix, withInjectedHeader } from './proxy.ts'
-import type { ProxyHandler, ProxyRequestContext } from './proxy.ts'
+import type { ProxyHandler } from './proxy.ts'
 
 export interface ApiTokenProxyConfig {
   name: string
@@ -14,26 +14,6 @@ export interface ApiTokenProxyConfig {
   headerName?: string | undefined
   headerPrefix?: string | undefined
   stripHeaders?: string[] | undefined
-  markerHeaderName?: string | undefined
-  markerSecretName?: SecretName | undefined
-}
-
-const matchesMarker = (
-  context: ProxyRequestContext,
-  markerHeaderName: string | undefined,
-  markerSecretName: SecretName | undefined,
-): Effect.Effect<boolean> => {
-  if (Predicate.isNullish(markerHeaderName) || Predicate.isNullish(markerSecretName)) {
-    return Effect.succeed(true)
-  }
-  return Effect.gen(function* () {
-    const expected = yield* optionalSecretConfig(markerSecretName).pipe(Effect.orElseSucceed(() => Option.none()))
-    if (Option.isNone(expected)) {
-      return true
-    }
-    const provided = context.request.headers[String.toLowerCase(markerHeaderName)]
-    return provided === Redacted.value(expected.value)
-  })
 }
 
 export const makeApiTokenProxy = (config: ApiTokenProxyConfig): ProxyHandler => {
@@ -45,10 +25,6 @@ export const makeApiTokenProxy = (config: ApiTokenProxyConfig): ProxyHandler => 
   return {
     authorize: (context) =>
       Effect.gen(function* () {
-        const shouldInject = yield* matchesMarker(context, config.markerHeaderName, config.markerSecretName)
-        if (!shouldInject) {
-          return makeProxyDecision.Forward({ headers: context.request.headers })
-        }
         const secret = yield* secretConfig(config.secretName)
         const headers = withInjectedHeader({
           headerName,
@@ -66,15 +42,10 @@ export const makeApiTokenProxy = (config: ApiTokenProxyConfig): ProxyHandler => 
   }
 }
 
-export interface DefaultApiTokenProxyOptions {
-  monidHosts?: string[] | undefined
-  projektorHosts?: string[] | undefined
-}
-
 const isCloudflareBrowserRunPath = (pathname: string): boolean =>
   String.startsWith('/client/v4/accounts/')(pathname) && String.includes('/browser-rendering')(pathname)
 
-export const makeDefaultApiTokenProxies = (options?: DefaultApiTokenProxyOptions): ProxyHandler[] => [
+export const makeDefaultApiTokenProxies = (): ProxyHandler[] => [
   makeApiTokenProxy({
     headerName: 'authorization',
     headerPrefix: 'Bearer ',
@@ -93,14 +64,14 @@ export const makeDefaultApiTokenProxies = (options?: DefaultApiTokenProxyOptions
   makeApiTokenProxy({
     headerName: 'authorization',
     headerPrefix: 'Bearer ',
-    hosts: options?.monidHosts ?? ['api.monid.ai'],
+    hosts: ['api.monid.ai'],
     name: 'monid',
     secretName: 'MONID_API_KEY',
   }),
   makeApiTokenProxy({
     headerName: 'authorization',
     headerPrefix: 'Bearer ',
-    hosts: options?.projektorHosts ?? ['projektor-api.totto2727.dev'],
+    hosts: ['projektor-api.totto2727.dev'],
     name: 'projektor',
     secretName: 'PROJEKTOR_API_TOKEN',
   }),

@@ -1,15 +1,16 @@
-import type { GatewayMiddlewareContext } from '@cloudflare/zt-types'
+import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Option, Ref } from 'effect'
+import { Effect, Layer, Match, Option, Predicate, Ref, Schema } from 'effect'
+import type { Scope } from 'effect'
 import { Base64 } from 'effect/encoding'
-import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
+import { HttpClient, HttpClientResponse, HttpEffect, HttpServerResponse } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { handleGatewayRequest } from './gateway-middleware.ts'
+import { createAuthProxyRuntime } from './gateway-middleware.ts'
+import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { AuthProxyRoutes, ProxyRegistryLive } from './router.ts'
-import type { AuthProxyRuntimeConfig } from './router.ts'
+import { dispatchProxyRequest } from './router.ts'
 import { TursoDbTokenProviderStatic } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
@@ -20,7 +21,6 @@ const httpsPort = 443
 const testSourcePort = 50_000
 
 const testEnv: Record<string, unknown> = {
-  AGENT_MARKER_TOKEN: 'marker-secret-value',
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
   GH_READ_ALL_TOKEN: 'ghp_read_all_token',
@@ -33,62 +33,10 @@ interface CapturedForward {
   url: string
   method: string
   authorization: string | undefined
-  markerHeader: string | undefined
   bodyText: string
 }
 
 type WebRequestHandler = (request: Request) => Promise<Response>
-
-const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
-  // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the Promise directly.
-  Effect.promise(() => handler(request))
-
-const makeTestHandler = (
-  config?: AuthProxyRuntimeConfig,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }> =>
-  Effect.gen(function* () {
-    const captured = yield* Ref.make<CapturedForward[]>([])
-    const configLayer = configProviderLayerFromWorkerEnv(testEnv)
-    const githubAppLayer = GitHubAppTokenProviderStatic('ghs_app_installation_token')
-    const tursoTokenLayer = TursoDbTokenProviderStatic('turso_short_lived_jwt')
-    const tokenProviders = Layer.mergeAll(githubAppLayer, tursoTokenLayer)
-    const registryLayer = ProxyRegistryLive(config).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness injects static token providers into ProxyRegistry.
-      Layer.provide(tokenProviders),
-    )
-    const transportLayer = Layer.succeed(UpstreamTransport, {
-      forward: ({ bodyOverride, headers, request, targetUrl }) =>
-        Effect.gen(function* () {
-          const bodyBytes =
-            bodyOverride ??
-            new Uint8Array(
-              yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
-            )
-          const entry: CapturedForward = {
-            authorization: headers['authorization'],
-            bodyText: new TextDecoder().decode(bodyBytes),
-            markerHeader: headers['x-auth-proxy-marker'],
-            method: request.method,
-            url: targetUrl.toString(),
-          }
-          yield* Ref.update(captured, (items) => [...items, entry])
-          return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
-        }),
-    })
-    const routes = AuthProxyRoutes.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness binds test ConfigProvider, ProxyRegistry, and mock UpstreamTransport.
-      HttpRouter.provideRequest(Layer.mergeAll(configLayer, registryLayer, transportLayer)),
-    )
-    const handler = HttpEffect.toWebHandler(
-      Effect.gen(function* () {
-        const http = yield* HttpRouter.toHttpEffect(routes)
-        return yield* http
-      }),
-    )
-    return { captured, handler }
-  })
-
-const expectedBasic = (token: string): string => `Basic ${Base64.encode(`x-access-token:${token}`)}`
 
 const dummyGatewayContext: GatewayMiddlewareContext = {
   accountId: 'test-account',
@@ -111,288 +59,427 @@ const dummyGatewayContext: GatewayMiddlewareContext = {
   uri: 'https://db-totto2727.turso.io/v2/pipeline',
 }
 
+const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
+  Effect.promise(async () => {
+    const result = await thunk()
+    return result
+  })
+
+const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
+  runPromise(async () => {
+    const response = await handler(request)
+    return response
+  })
+
+const invokeGateway = (
+  runtime: AuthProxyRuntime,
+  request: Request,
+  next: GatewayMiddlewareNext,
+): Effect.Effect<Response> =>
+  runPromise(async () => {
+    const response = await runtime.handleGateway(request, dummyGatewayContext, next)
+    return response
+  })
+
+const readResponseText = (response: Response): Effect.Effect<string> =>
+  runPromise(async () => {
+    const text = await response.text()
+    return text
+  })
+
+const GraphQLVariablesIdStruct = Schema.Struct({
+  id: Schema.optional(Schema.String),
+})
+
+const GraphQLNodeVariablesSchema = Schema.Struct({
+  variables: Schema.optional(GraphQLVariablesIdStruct),
+})
+
+const decodeGraphQLNodeVariables = Schema.decodeUnknownOption(Schema.fromJsonString(GraphQLNodeVariablesSchema))
+
+const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string, unknown> => {
+  if (nodeId === 'R_allowed_node') {
+    return { data: { node: { repository: { owner: { login: 'totto2727-org' } } } } }
+  }
+  if (nodeId === 'R_external_node') {
+    return { data: { node: { repository: { owner: { login: 'external-org' } } } } }
+  }
+  return { data: { node: undefined } }
+}
+
+const mockGraphQLHttpClient = HttpClient.make((request) => {
+  const bodyText = Match.value(request.body).pipe(
+    Match.tag('Uint8Array', ({ body }) => new TextDecoder().decode(body)),
+    Match.tag('Raw', ({ body }) => (Predicate.isString(body) ? body : '')),
+    Match.orElse(() => ''),
+  )
+  const parsed = decodeGraphQLNodeVariables(bodyText)
+  const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
+  const payload = resolveMockNodeOwnerPayload(nodeId)
+  return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(payload, { status: httpStatusOk })))
+})
+
+const makeTestHandler = (): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
+  never,
+  Scope.Scope
+> =>
+  Effect.gen(function* () {
+    const captured = yield* Ref.make<CapturedForward[]>([])
+    const transportLayer = Layer.succeed(UpstreamTransport, {
+      forward: ({ bodyOverride, headers, request, targetUrl }) =>
+        Effect.gen(function* () {
+          const bodyBytes =
+            bodyOverride ??
+            new Uint8Array(
+              yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
+            )
+          const entry: CapturedForward = {
+            authorization: headers['authorization'],
+            bodyText: new TextDecoder().decode(bodyBytes),
+            method: request.method,
+            url: targetUrl.toString(),
+          }
+          yield* Ref.update(captured, (items) => [...items, entry])
+          return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
+        }),
+    })
+    const testLayer = Layer.mergeAll(
+      configProviderLayerFromWorkerEnv(testEnv),
+      GitHubAppTokenProviderStatic('ghs_app_installation_token'),
+      TursoDbTokenProviderStatic('turso_short_lived_jwt'),
+      Layer.succeed(HttpClient.HttpClient, mockGraphQLHttpClient),
+      transportLayer,
+    )
+    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
+    yield* Effect.addFinalizer(() => runPromise(dispose))
+    return { captured, handler }
+  })
+
+const expectedBasic = (token: string): string => `Basic ${Base64.encode(`x-access-token:${token}`)}`
+
+const makePipelineRequest = (): Request =>
+  new Request('https://db-totto2727.turso.io/v2/pipeline', {
+    body: '{"requests":[]}',
+    headers: { 'content-type': 'application/json' },
+    method: 'POST',
+  })
+
+const passthroughNext = async (forwardedRequest: Request): Promise<Response> => {
+  const response = await Promise.resolve(
+    new Response(forwardedRequest.headers.get('authorization') ?? '', { status: httpStatusOk }),
+  )
+  return response
+}
+
 describe('api token and turso proxies', () => {
   it.effect('injects Worker Secrets for API services and dynamic JWT for Turso HTTPS', () =>
-    Effect.gen(function* () {
-      const { captured, handler } = yield* makeTestHandler()
-      const cases: [string, string, string][] = [
-        [
-          'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content',
-          'POST',
-          'Bearer cf-browser-token',
-        ],
-        ['https://context7.com/api/v1/search', 'GET', 'Bearer ctx7-token'],
-        ['https://mcp.context7.com/mcp', 'POST', 'Bearer ctx7-token'],
-        ['https://api.monid.ai/v1/monitors', 'GET', 'Bearer monid-token'],
-        ['https://projektor-api.totto2727.dev/v1/issues', 'POST', 'Bearer projektor-token'],
-        ['https://api.turso.tech/v1/databases', 'GET', 'Bearer turso-api-token'],
-        ['https://app-totto2727-ai.turso.io/v2/pipeline', 'POST', 'Bearer turso_short_lived_jwt'],
-      ]
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { captured, handler } = yield* makeTestHandler()
+        const cases: [string, string, string][] = [
+          [
+            'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content',
+            'POST',
+            'Bearer cf-browser-token',
+          ],
+          ['https://context7.com/api/v1/search', 'GET', 'Bearer ctx7-token'],
+          ['https://mcp.context7.com/mcp', 'POST', 'Bearer ctx7-token'],
+          ['https://api.monid.ai/v1/monitors', 'GET', 'Bearer monid-token'],
+          ['https://projektor-api.totto2727.dev/v1/issues', 'POST', 'Bearer projektor-token'],
+          ['https://api.turso.tech/v1/databases', 'GET', 'Bearer turso-api-token'],
+          ['https://app-totto2727-ai.turso.io/v2/pipeline', 'POST', 'Bearer turso_short_lived_jwt'],
+        ]
 
-      const statuses = yield* Effect.forEach(cases, ([url, method]) =>
-        invokeWebHandler(
+        const statuses = yield* Effect.forEach(cases, ([url, method]) =>
+          invokeWebHandler(
+            handler,
+            new Request(url, {
+              headers: { authorization: 'Bearer dummy-client-token' },
+              method,
+            }),
+          ).pipe(Effect.map((response) => response.status)),
+        )
+        const nonBrowserCf = yield* invokeWebHandler(
           handler,
-          new Request(url, {
-            headers: { authorization: 'Bearer dummy-client-token' },
-            method,
-          }),
-        ).pipe(Effect.map((response) => response.status)),
-      )
-      const nonBrowserCf = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.cloudflare.com/client/v4/zones', { method: 'GET' }),
-      )
-      const forwarded = yield* Ref.get(captured)
+          new Request('https://api.cloudflare.com/client/v4/zones', { method: 'GET' }),
+        )
+        const forwarded = yield* Ref.get(captured)
 
-      expect(statuses).toStrictEqual(cases.map(() => httpStatusOk))
-      expect(forwarded.map((item) => item.authorization)).toStrictEqual(cases.map((entry) => entry[2]))
-      expect(nonBrowserCf.status).toBe(httpStatusForbidden)
-    }),
+        expect(statuses).toStrictEqual(cases.map(() => httpStatusOk))
+        expect(forwarded.map((item) => item.authorization)).toStrictEqual(cases.map((entry) => entry[2]))
+        expect(nonBrowserCf.status).toBe(httpStatusForbidden)
+      }),
+    ),
   )
 })
 
 describe('github git and rest proxy', () => {
   it.effect('separates GitHub git-receive-pack (App) and git-upload-pack (READ ALL), blocking external push', () =>
-    Effect.gen(function* () {
-      const { captured, handler } = yield* makeTestHandler()
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { captured, handler } = yield* makeTestHandler()
 
-      const allowedRequests = [
-        new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-receive-pack'),
-        new Request('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack', {
-          body: 'pack-stream-payload',
-          method: 'POST',
-        }),
-        new Request('https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack'),
-        new Request('https://github.com/torvalds/linux.git/git-upload-pack', {
-          body: 'want-stream-payload',
-          method: 'POST',
-        }),
-      ]
+        const allowedRequests = [
+          new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-receive-pack'),
+          new Request('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack', {
+            body: 'pack-stream-payload',
+            method: 'POST',
+          }),
+          new Request('https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack'),
+          new Request('https://github.com/torvalds/linux.git/git-upload-pack', {
+            body: 'want-stream-payload',
+            method: 'POST',
+          }),
+        ]
 
-      const statuses = yield* Effect.forEach(allowedRequests, (request) =>
-        invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
-      )
-      const blockedExternalPush = yield* invokeWebHandler(
-        handler,
-        new Request('https://github.com/torvalds/linux.git/git-receive-pack', { body: 'evil', method: 'POST' }),
-      )
-      const forwarded = yield* Ref.get(captured)
+        const statuses = yield* Effect.forEach(allowedRequests, (request) =>
+          invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+        )
+        const blockedExternalPush = yield* invokeWebHandler(
+          handler,
+          new Request('https://github.com/torvalds/linux.git/git-receive-pack', { body: 'evil', method: 'POST' }),
+        )
+        const forwarded = yield* Ref.get(captured)
 
-      expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk, httpStatusOk])
-      expect(blockedExternalPush.status).toBe(httpStatusForbidden)
-      expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-        expectedBasic('ghs_app_installation_token'),
-        expectedBasic('ghs_app_installation_token'),
-        expectedBasic('ghp_read_all_token'),
-        expectedBasic('ghp_read_all_token'),
-      ])
-      expect(forwarded.map((item) => item.bodyText)).toStrictEqual([
-        '',
-        'pack-stream-payload',
-        '',
-        'want-stream-payload',
-      ])
-    }),
+        expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk, httpStatusOk])
+        expect(blockedExternalPush.status).toBe(httpStatusForbidden)
+        expect(forwarded.map((item) => item.authorization)).toStrictEqual([
+          expectedBasic('ghs_app_installation_token'),
+          expectedBasic('ghs_app_installation_token'),
+          expectedBasic('ghp_read_all_token'),
+          expectedBasic('ghp_read_all_token'),
+        ])
+        expect(forwarded.map((item) => item.bodyText)).toStrictEqual([
+          '',
+          'pack-stream-payload',
+          '',
+          'want-stream-payload',
+        ])
+      }),
+    ),
   )
 })
 
 describe('github rest proxy', () => {
   it.effect('enforces GitHub REST write isolation and blocks external writes', () =>
-    Effect.gen(function* () {
-      const { captured, handler } = yield* makeTestHandler()
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { captured, handler } = yield* makeTestHandler()
 
-      const externalRead = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/repos/external-org/repo', {
-          headers: { authorization: 'token ghp_dummy_gh_cli_token' },
-          method: 'GET',
-        }),
-      )
-      const allowedWrite = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/repos/totto2727-org/auth-proxy/issues', {
-          body: JSON.stringify({ title: 'Test' }),
-          method: 'POST',
-        }),
-      )
-      const allowedUpload = yield* invokeWebHandler(
-        handler,
-        new Request('https://uploads.github.com/repos/totto2727-org/auth-proxy/releases/1/assets', {
-          body: 'binary-asset',
-          method: 'POST',
-        }),
-      )
-      const blockedExternalWrite = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/repos/external-org/repo/issues', {
-          body: JSON.stringify({ title: 'Blocked' }),
-          method: 'POST',
-        }),
-      )
-      const blockedUserWrite = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/user/repos', {
-          body: JSON.stringify({ name: 'nope' }),
-          method: 'POST',
-        }),
-      )
-      const forwarded = yield* Ref.get(captured)
+        const externalRead = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/repos/external-org/repo', {
+            headers: { authorization: 'token ghp_dummy_gh_cli_token' },
+            method: 'GET',
+          }),
+        )
+        const allowedWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/issues', {
+            body: JSON.stringify({ title: 'Test' }),
+            method: 'POST',
+          }),
+        )
+        const allowedUpload = yield* invokeWebHandler(
+          handler,
+          new Request('https://uploads.github.com/repos/totto2727-org/auth-proxy/releases/1/assets', {
+            body: 'binary-asset',
+            method: 'POST',
+          }),
+        )
+        const blockedExternalWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/repos/external-org/repo/issues', {
+            body: JSON.stringify({ title: 'Blocked' }),
+            method: 'POST',
+          }),
+        )
+        const blockedUserWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/user/repos', {
+            body: JSON.stringify({ name: 'nope' }),
+            method: 'POST',
+          }),
+        )
+        const forwarded = yield* Ref.get(captured)
 
-      expect([externalRead.status, allowedWrite.status, allowedUpload.status]).toStrictEqual([
-        httpStatusOk,
-        httpStatusOk,
-        httpStatusOk,
-      ])
-      expect([blockedExternalWrite.status, blockedUserWrite.status]).toStrictEqual([
-        httpStatusForbidden,
-        httpStatusForbidden,
-      ])
-      expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-        'Bearer ghp_read_all_token',
-        'Bearer ghs_app_installation_token',
-        'Bearer ghs_app_installation_token',
-      ])
-    }),
+        expect([externalRead.status, allowedWrite.status, allowedUpload.status]).toStrictEqual([
+          httpStatusOk,
+          httpStatusOk,
+          httpStatusOk,
+        ])
+        expect([blockedExternalWrite.status, blockedUserWrite.status]).toStrictEqual([
+          httpStatusForbidden,
+          httpStatusForbidden,
+        ])
+        expect(forwarded.map((item) => item.authorization)).toStrictEqual([
+          'Bearer ghp_read_all_token',
+          'Bearer ghs_app_installation_token',
+          'Bearer ghs_app_installation_token',
+        ])
+      }),
+    ),
   )
 })
-
-const resolveTestNodeOwner = (nodeId: string): Option.Option<string> => {
-  if (nodeId === 'R_allowed_node') {
-    return Option.some('totto2727-org')
-  }
-  if (nodeId === 'R_external_node') {
-    return Option.some('external-org')
-  }
-  return Option.none()
-}
 
 describe('github graphql routing', () => {
-  it.effect('routes pure read queries to READ ALL, resolves mutation node owners, and blocks external mutations', () =>
-    Effect.gen(function* () {
-      const { captured, handler } = yield* makeTestHandler({
-        resolveGraphQLNodeOwner: (nodeId) => Effect.succeed(resolveTestNodeOwner(nodeId)),
-      })
-      const queryBody = JSON.stringify({ query: 'query { viewer { login } }' })
-      const mutationByNode = JSON.stringify({
-        query: 'mutation($id: ID!) { addComment(input: { subjectId: $id, body: "ok" }) { clientMutationId } }',
-        variables: { id: 'R_allowed_node' },
-      })
-      const mutationExternalNode = JSON.stringify({
-        query: 'mutation($id: ID!) { addComment(input: { subjectId: $id, body: "nope" }) { clientMutationId } }',
-        variables: { id: 'R_external_node' },
-      })
-      const mutationUnknown = JSON.stringify({
-        query: 'mutation { addComment(input: { subjectId: "unknown", body: "x" }) { clientMutationId } }',
-      })
+  it.effect(
+    'routes pure read queries to READ ALL, resolves mutation node owners via HttpClient, and blocks external mutations',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { captured, handler } = yield* makeTestHandler()
+          const queryBody = JSON.stringify({ query: 'query { viewer { login } }' })
+          const mutationByNode = JSON.stringify({
+            query: 'mutation($id: ID!) { addComment(input: { subjectId: $id, body: "ok" }) { clientMutationId } }',
+            variables: { id: 'R_allowed_node' },
+          })
+          const mutationExternalNode = JSON.stringify({
+            query: 'mutation($id: ID!) { addComment(input: { subjectId: $id, body: "nope" }) { clientMutationId } }',
+            variables: { id: 'R_external_node' },
+          })
+          const mutationUnknown = JSON.stringify({
+            query: 'mutation { addComment(input: { subjectId: "unknown", body: "x" }) { clientMutationId } }',
+          })
 
-      const readRes = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/graphql', { body: queryBody, method: 'POST' }),
-      )
-      const allowedMutRes = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/graphql', { body: mutationByNode, method: 'POST' }),
-      )
-      const blockedExtRes = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/graphql', { body: mutationExternalNode, method: 'POST' }),
-      )
-      const blockedUnknownRes = yield* invokeWebHandler(
-        handler,
-        new Request('https://api.github.com/graphql', { body: mutationUnknown, method: 'POST' }),
-      )
-      const forwarded = yield* Ref.get(captured)
+          const readRes = yield* invokeWebHandler(
+            handler,
+            new Request('https://api.github.com/graphql', { body: queryBody, method: 'POST' }),
+          )
+          const allowedMutRes = yield* invokeWebHandler(
+            handler,
+            new Request('https://api.github.com/graphql', { body: mutationByNode, method: 'POST' }),
+          )
+          const blockedExtRes = yield* invokeWebHandler(
+            handler,
+            new Request('https://api.github.com/graphql', { body: mutationExternalNode, method: 'POST' }),
+          )
+          const blockedUnknownRes = yield* invokeWebHandler(
+            handler,
+            new Request('https://api.github.com/graphql', { body: mutationUnknown, method: 'POST' }),
+          )
+          const forwarded = yield* Ref.get(captured)
 
-      expect([readRes.status, allowedMutRes.status]).toStrictEqual([httpStatusOk, httpStatusOk])
-      expect([blockedExtRes.status, blockedUnknownRes.status]).toStrictEqual([httpStatusForbidden, httpStatusForbidden])
-      expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-        'Bearer ghp_read_all_token',
-        'Bearer ghs_app_installation_token',
-      ])
-    }),
+          expect([readRes.status, allowedMutRes.status]).toStrictEqual([httpStatusOk, httpStatusOk])
+          expect([blockedExtRes.status, blockedUnknownRes.status]).toStrictEqual([
+            httpStatusForbidden,
+            httpStatusForbidden,
+          ])
+          expect(forwarded.map((item) => item.authorization)).toStrictEqual([
+            'Bearer ghp_read_all_token',
+            'Bearer ghs_app_installation_token',
+          ])
+        }),
+      ),
   )
 })
 
-describe('gateway middleware and coexistence', () => {
-  it.effect('supports human browser coexistence, health checks, and fail-closed unmatched hosts', () =>
-    Effect.gen(function* () {
-      const { captured, handler } = yield* makeTestHandler({ requireMarkerForBrowserTraffic: true })
+describe('gateway middleware and health routing', () => {
+  it.effect(
+    'injects GitHub READ ALL token on github.com GET, serves /_health, and fails closed for unmatched hosts',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { captured, handler } = yield* makeTestHandler()
 
-      const browserResponse = yield* invokeWebHandler(
-        handler,
-        new Request('https://github.com/totto2727-org/auth-proxy', {
-          headers: { 'user-agent': 'Mozilla/5.0' },
-          method: 'GET',
-        }),
-      )
-      const agentResponse = yield* invokeWebHandler(
-        handler,
-        new Request('https://github.com/totto2727-org/auth-proxy', {
-          headers: { 'user-agent': 'Mozilla/5.0', 'x-auth-proxy-marker': 'marker-secret-value' },
-          method: 'GET',
-        }),
-      )
-      const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy.workers.dev/_health'))
-      const unmatched = yield* invokeWebHandler(handler, new Request('https://example.com/anything'))
-      const forwarded = yield* Ref.get(captured)
+          const githubGet = yield* invokeWebHandler(
+            handler,
+            new Request('https://github.com/totto2727-org/auth-proxy', {
+              headers: { authorization: 'Basic ZHVtbXk6ZHVtbXk=' },
+              method: 'GET',
+            }),
+          )
+          const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy.workers.dev/_health'))
+          const unmatched = yield* invokeWebHandler(handler, new Request('https://example.com/anything'))
+          const forwarded = yield* Ref.get(captured)
 
-      expect([browserResponse.status, agentResponse.status, health.status, unmatched.status]).toStrictEqual([
-        httpStatusOk,
-        httpStatusOk,
-        httpStatusOk,
-        httpStatusForbidden,
-      ])
-      expect(forwarded[firstIndex]?.authorization).toBeUndefined()
-      expect(forwarded[secondIndex]?.authorization).toBe(expectedBasic('ghp_read_all_token'))
-      expect(forwarded[secondIndex]?.markerHeader).toBeUndefined()
-    }),
+          expect([githubGet.status, health.status, unmatched.status]).toStrictEqual([
+            httpStatusOk,
+            httpStatusOk,
+            httpStatusForbidden,
+          ])
+          expect(forwarded[firstIndex]?.authorization).toBe(expectedBasic('ghp_read_all_token'))
+        }),
+      ),
   )
 
   it.effect('streams request and response bodies transparently through GatewayMiddleware next()', () =>
-    Effect.gen(function* () {
-      const capturedNext: { authorization: string | undefined; bodyText: string } = {
-        authorization: undefined,
-        bodyText: '',
-      }
-      const chunkPayload = 'streaming-turso-pipeline-request'
-      const responsePayload = 'streaming-turso-pipeline-response'
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capturedNext: { authorization: string | undefined; bodyText: string } = {
+          authorization: undefined,
+          bodyText: '',
+        }
+        const chunkPayload = 'streaming-turso-pipeline-request'
+        const responsePayload = 'streaming-turso-pipeline-response'
 
-      const mockHttpClient = HttpClient.make((request) => {
-        const tokenResponse = Response.json({ jwt: 'dynamic-turso-jwt' }, { status: httpStatusOk })
-        return Effect.succeed(HttpClientResponse.fromWeb(request, tokenResponse))
-      })
+        const mockHttpClient = HttpClient.make((request) => {
+          const tokenResponse = Response.json({ jwt: 'dynamic-turso-jwt' }, { status: httpStatusOk })
+          return Effect.succeed(HttpClientResponse.fromWeb(request, tokenResponse))
+        })
 
-      const request = new Request('https://db-totto2727.turso.io/v2/pipeline', {
-        body: chunkPayload,
-        headers: { 'content-type': 'application/json' },
-        method: 'POST',
-      })
+        const runtime = createAuthProxyRuntime(testEnv, Layer.succeed(HttpClient.HttpClient, mockHttpClient))
+        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
-      const response = yield* Effect.promise(
-        // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes the GatewayMiddleware Promise directly.
-        () =>
-          handleGatewayRequest({
-            context: dummyGatewayContext,
-            env: testEnv,
-            httpClientLayer: Layer.succeed(HttpClient.HttpClient, mockHttpClient),
-            next: async (forwardedRequest) => {
-              capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
-              capturedNext.bodyText = await forwardedRequest.text()
-              return new Response(responsePayload, {
-                headers: { 'content-type': 'application/json' },
-                status: httpStatusOk,
-              })
-            },
-            request,
+        const request = new Request('https://db-totto2727.turso.io/v2/pipeline', {
+          body: chunkPayload,
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        })
+
+        const response = yield* invokeGateway(runtime, request, async (forwardedRequest) => {
+          capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
+          capturedNext.bodyText = await forwardedRequest.text()
+          return new Response(responsePayload, {
+            headers: { 'content-type': 'application/json' },
+            status: httpStatusOk,
+          })
+        })
+        const responseText = yield* readResponseText(response)
+
+        expect(response.status).toBe(httpStatusOk)
+        expect(responseText).toBe(responsePayload)
+        expect(capturedNext.authorization).toBe('Bearer dynamic-turso-jwt')
+        expect(capturedNext.bodyText).toBe(chunkPayload)
+      }),
+    ),
+  )
+})
+
+describe('shared AuthProxyRuntime token cache', () => {
+  it.effect('shares a single handler across handleFetch and handleGateway and reuses in-memory token caches', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tokenCalls = yield* Ref.make(emptyBufferLength)
+        const mockHttpClient = HttpClient.make((request) =>
+          Effect.gen(function* () {
+            yield* Ref.update(tokenCalls, (count) => count + secondIndex)
+            const tokenResponse = Response.json({ jwt: 'cached-turso-jwt' }, { status: httpStatusOk })
+            return HttpClientResponse.fromWeb(request, tokenResponse)
           }),
-      )
-      // oxlint-disable-next-line typescript/promise-function-async -- Effect.promise consumes response.text() directly.
-      const responseText = yield* Effect.promise(() => response.text())
+        )
 
-      expect(response.status).toBe(httpStatusOk)
-      expect(responseText).toBe(responsePayload)
-      expect(capturedNext.authorization).toBe('Bearer dynamic-turso-jwt')
-      expect(capturedNext.bodyText).toBe(chunkPayload)
-    }),
+        const runtime = createAuthProxyRuntime(testEnv, Layer.succeed(HttpClient.HttpClient, mockHttpClient))
+        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
+
+        const health = yield* invokeWebHandler(
+          runtime.handleFetch,
+          new Request('https://auth-proxy.workers.dev/_health'),
+        )
+        const healthBody = yield* readResponseText(health)
+        const first = yield* invokeGateway(runtime, makePipelineRequest(), passthroughNext)
+        const second = yield* invokeGateway(runtime, makePipelineRequest(), passthroughNext)
+
+        const firstAuth = yield* readResponseText(first)
+        const secondAuth = yield* readResponseText(second)
+        const calls = yield* Ref.get(tokenCalls)
+
+        expect([health.status, first.status, second.status]).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk])
+        expect(healthBody).toBe('ok')
+        expect([firstAuth, secondAuth]).toStrictEqual(['Bearer cached-turso-jwt', 'Bearer cached-turso-jwt'])
+        expect(calls).toBe(secondIndex)
+      }),
+    ),
   )
 })

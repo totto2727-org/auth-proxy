@@ -37,7 +37,7 @@ Click **Create GitHub App**.
 2. **Generate a Private Key (PEM)**: Scroll to **Private keys** and click **Generate a private key**. GitHub downloads a `.pem` file (PKCS#1 `-----BEGIN RSA PRIVATE KEY-----` format). `auth-proxy` accepts both PKCS#1 (`BEGIN RSA PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`) formats directly.
 3. **Install the App on target accounts/organizations**:
    - Open **Install App** from the left sidebar.
-   - Install the App on each allowed owner account or organization, such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles` (matching `GITHUB_ALLOWED_OWNERS`).
+   - Install the App on each allowed owner account or organization, such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles` (matching the allowed owners `totto2727` and `totto2727-*`).
    - **Do not register `installation_id`**: `auth-proxy` dynamically resolves `owner -> installation_id` via `GET /app/installations` and caches the mapping per owner, so no manual `installation_id` configuration is needed.
 
 ## 4. Create `GH_READ_ALL_TOKEN` for `totto2727-ai`

@@ -36,10 +36,6 @@ jobs:
           MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
           PROJEKTOR_API_TOKEN: ${{ secrets.PROJEKTOR_API_TOKEN }}
           TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
-          GITHUB_ALLOWED_OWNERS: ${{ vars.GITHUB_ALLOWED_OWNERS }}
-          MONID_HOSTS: ${{ vars.MONID_HOSTS }}
-          PROJEKTOR_HOSTS: ${{ vars.PROJEKTOR_HOSTS }}
-          TURSO_ORGANIZATIONS: ${{ vars.TURSO_ORGANIZATIONS }}
         run: |
           eval "$(nix print-dev-env "$GITHUB_WORKSPACE#ci")"
           vp run deploy
