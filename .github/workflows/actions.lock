@@ -9,40 +9,48 @@ workflows:
     '.github/workflows/deploy.yml':
         - 'actions/checkout@v7.0.1'
         - 'totto2727-org/monorepo@main'
+    '.github/workflows/verify-lockfile.yaml':
+        - 'actions/checkout@v7.0.1'
+        - 'github/gh-actions-lock@verify/v0.5.1'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'determinatesystems/determinate-nix-action@2a0be2498974c2b6327e19780488744384637d88':
-        ref: 'v3.21.7'
-        commit: 'sha1-2a0be2498974c2b6327e19780488744384637d88'
+    'determinatesystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04':
+        ref: 'v3.24.5'
+        commit: 'sha1-d807decd753207f0fad037e6bef17ded35c92b04'
         owner_id: 80991770
         repo_id: 983748827
         uses:
-            - 'determinatesystems/nix-installer-action@33c9ab3ef95cd57c164d9d6eb1f9a46338538d41'
+            - 'determinatesystems/nix-installer-action@2559b44fed7d4fc978e8dd0e379661afb8b73590'
     'determinatesystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7':
         ref: 'v15'
         commit: 'sha1-84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7'
         owner_id: 80991770
         repo_id: 657706878
-    'determinatesystems/nix-installer-action@33c9ab3ef95cd57c164d9d6eb1f9a46338538d41':
+    'determinatesystems/nix-installer-action@2559b44fed7d4fc978e8dd0e379661afb8b73590':
         ref: 'main'
-        commit: 'sha1-33c9ab3ef95cd57c164d9d6eb1f9a46338538d41'
+        commit: 'sha1-2559b44fed7d4fc978e8dd0e379661afb8b73590'
         owner_id: 80991770
         repo_id: 588678074
+    'github/gh-actions-lock@verify/v0.5.1':
+        ref: 'verify/v0.5.1'
+        commit: 'sha1-5fa07d19c267d19e29f4341f10fdf7f516375038'
+        owner_id: 9919
+        repo_id: 1217640442
     'totto2727-org/monorepo@main':
         ref: 'main'
-        commit: 'sha1-b762e11c1602d834e96a671a6b3a9891f0610ac2'
+        commit: 'sha1-17193eb149762febddf1ce3691ccdbed2a6bf42a'
         owner_id: 120071595
         repo_id: 989977068
         uses:
-            - 'determinatesystems/determinate-nix-action@2a0be2498974c2b6327e19780488744384637d88'
+            - 'determinatesystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04'
             - 'determinatesystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7'
-            - 'voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af'
-    'voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af':
-        ref: 'v1.21.2'
-        commit: 'sha1-68f39c78aaf39be468cabd2afb09c162574c84af'
+            - 'voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76'
+    'voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76':
+        ref: 'v1.22.0'
+        commit: 'sha1-cab1ab9eaff52d4857875f4f2c016e36af8f2c76'
         owner_id: 149750581
         repo_id: 1133264797
