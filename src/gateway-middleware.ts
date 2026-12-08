@@ -1,5 +1,6 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { Context, Layer } from 'effect'
+import { SecureRandom, Signature } from 'effect/crypto'
 import { FetchHttpClient, HttpEffect } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
@@ -20,14 +21,18 @@ export const createAuthProxyRuntime = (
   env: object,
   httpClientLayer: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
 ): AuthProxyRuntime => {
+  const signatureLayer = Signature.layerWebCrypto.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root wires SecureRandom into WebCrypto Signature.
+    Layer.provide(SecureRandom.layerWebCrypto),
+  )
   const appLayer = Layer.mergeAll(
     configProviderLayerFromWorkerEnv(env),
     GitHubAppTokenProviderLive(),
     TursoDbTokenProviderLive(),
     UpstreamTransportFromHttpClient,
   ).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies HttpClient to all application services.
-    Layer.provideMerge(httpClientLayer),
+    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies HttpClient and Signature to all application services.
+    Layer.provideMerge(Layer.mergeAll(httpClientLayer, signatureLayer)),
   )
   const webHandler = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, appLayer)
 

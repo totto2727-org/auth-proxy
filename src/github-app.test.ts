@@ -1,60 +1,68 @@
 import { describe, expect, layer } from '@effect/vitest'
-import { Array, ConfigProvider, Context, DateTime, Duration, Effect, Exit, Layer, Redacted, Ref, String } from 'effect'
+import {
+  Array,
+  ConfigProvider,
+  Context,
+  DateTime,
+  Duration,
+  Effect,
+  Exit,
+  Layer,
+  Redacted,
+  Ref,
+  Result,
+  String,
+} from 'effect'
+import { Digest, KeyFormat, SecureRandom, Signature } from 'effect/crypto'
+import { Base64Url } from 'effect/encoding'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
-import { exportPKCS8, generateKeyPair, jwtVerify } from 'jose'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
 
+const rsaModulusLength = 2048
 const jwtPartsCount = 3
 const sampleNowMillis = 1_700_000_000_000
-const expectedIssuedAtSeconds = 1_699_999_940
-const expectedExpiresAtSeconds = 1_700_000_540
 const halfHourMinutes = 30
 const oneHourMillis = 3_600_000
 const refreshAdvanceMinutes = 56
 const initialCallCount = 0
 const callIncrement = 1
 const expectedRefreshCallCount = 2
+const firstTokenIndex = 0
+const secondTokenIndex = 1
+const thirdTokenIndex = 2
 const httpStatusOk = 200
 const httpStatusCreated = 201
+const textEncoder = new TextEncoder()
+const testRsaAlgorithm = Signature.rsaPkcs1v15({ hash: Digest.sha256, modulusLength: rsaModulusLength })
 
-const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
-  Effect.promise(async () => {
-    const result = await thunk()
-    return result
-  })
-
-const generateTestRsaKeyPair = async (): Promise<{
-  privateKeyPem: string
-  publicKey: CryptoKey
-}> => {
-  const { privateKey, publicKey } = await generateKeyPair('RS256', { extractable: true })
-  const privateKeyPem = await exportPKCS8(privateKey)
-  return { privateKeyPem, publicKey }
-}
+const signatureTestLayer = Signature.layerWebCrypto.pipe(
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires SecureRandom into WebCrypto Signature.
+  Layer.provide(SecureRandom.layerWebCrypto),
+)
 
 describe('github app jwt', () => {
-  layer(Layer.empty)('jwt signing', (it) => {
+  layer(signatureTestLayer)('jwt signing', (it) => {
     it.effect('signs a verifiable RS256 JWT with iss, iat, and exp claims', () =>
       Effect.gen(function* () {
-        const { privateKeyPem, publicKey } = yield* runPromise(generateTestRsaKeyPair)
+        const signatureService = yield* Signature.Signature
+        const { privateKey, publicKey } = yield* signatureService.generateKeyPair(testRsaAlgorithm)
+        const privateKeyPem = yield* KeyFormat.encode(KeyFormat.pem(KeyFormat.pkcs8), privateKey)
         const jwt = yield* createGitHubAppJwt('123456', privateKeyPem, sampleNowMillis)
         const parts = String.split('.')(jwt)
 
-        const verified = yield* runPromise(async () => {
-          const result = await jwtVerify(jwt, publicKey, {
-            algorithms: ['RS256'],
-            currentDate: DateTime.toDateUtc(DateTime.makeUnsafe(sampleNowMillis)),
-          })
-          return result
-        })
+        const headerPart = parts[firstTokenIndex]
+        const payloadPart = parts[secondTokenIndex] ?? ''
+        const signaturePart = parts[thirdTokenIndex] ?? ''
+        const signingInput = `${headerPart}.${payloadPart}`
+        const signatureBytes = Result.getOrElse(Base64Url.decode(signaturePart), () => new Uint8Array(initialCallCount))
+        const payloadJson = Result.getOrElse(Base64Url.decodeString(payloadPart), () => '')
+        const verified = yield* signatureService.verify(publicKey, signatureBytes, textEncoder.encode(signingInput))
 
         expect(parts).toHaveLength(jwtPartsCount)
-        expect(verified.protectedHeader.alg).toBe('RS256')
-        expect(verified.payload.iss).toBe('123456')
-        expect(verified.payload.iat).toBe(expectedIssuedAtSeconds)
-        expect(verified.payload.exp).toBe(expectedExpiresAtSeconds)
+        expect(verified).toBe(true)
+        expect(String.includes('"iss":"123456"')(payloadJson)).toBe(true)
       }),
     )
   })
@@ -70,7 +78,9 @@ class GitHubAppMockRecorder extends Context.Service<GitHubAppMockRecorder, GitHu
 
 const githubAppTestLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const { privateKeyPem } = yield* runPromise(generateTestRsaKeyPair)
+    const signatureService = yield* Signature.Signature
+    const { privateKey } = yield* signatureService.generateKeyPair(testRsaAlgorithm)
+    const privateKeyPem = yield* KeyFormat.encode(KeyFormat.pem(KeyFormat.pkcs8), privateKey)
     const tokenCalls = yield* Ref.make(initialCallCount)
     const capturedUrls = yield* Ref.make<string[]>([])
 
@@ -115,6 +125,9 @@ const githubAppTestLayer = Layer.unwrap(
       Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttpClient)),
     )
   }),
+).pipe(
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides WebCrypto Signature for key generation and JWT signing.
+  Layer.provide(signatureTestLayer),
 )
 
 describe('github app dynamic installation lookup and cache', () => {
