@@ -23,7 +23,7 @@ const testEnv: Record<string, unknown> = {
   AGENT_MARKER_TOKEN: 'marker-secret-value',
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
-  GITHUB_READ_ALL_TOKEN: 'ghp_read_all_token',
+  GH_READ_ALL_TOKEN: 'ghp_read_all_token',
   MONID_API_KEY: 'monid-token',
   PROJEKTOR_API_TOKEN: 'projektor-token',
   TURSO_API_TOKEN: 'turso-api-token',

@@ -23,14 +23,15 @@ export default Stack(
   'auth-proxy',
   { providers: Cloudflare.providers(), state: DeploymentState },
   Effect.gen(function* () {
+    const ghAppId = yield* Config.String('GH_APP_ID').pipe(Config.withDefault(''))
     const worker = yield* Cloudflare.Worker('auth-proxy', {
       compatibility: { date: '2026-09-25', flags: ['nodejs_compat'] },
       env: {
         CLOUDFLARE_BROWSER_RUN_TOKEN: bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN'),
         CONTEXT7_API_KEY: bindWorkerSecret('CONTEXT7_API_KEY'),
-        GITHUB_APP_ID: bindWorkerSecret('GITHUB_APP_ID'),
-        GITHUB_APP_PRIVATE_KEY: bindWorkerSecret('GITHUB_APP_PRIVATE_KEY'),
-        GITHUB_READ_ALL_TOKEN: bindWorkerSecret('GITHUB_READ_ALL_TOKEN'),
+        GH_APP_ID: ghAppId,
+        GH_APP_PRIVATE_KEY: bindWorkerSecret('GH_APP_PRIVATE_KEY'),
+        GH_READ_ALL_TOKEN: bindWorkerSecret('GH_READ_ALL_TOKEN'),
         MONID_API_KEY: bindWorkerSecret('MONID_API_KEY'),
         PROJEKTOR_API_TOKEN: bindWorkerSecret('PROJEKTOR_API_TOKEN'),
         TURSO_API_TOKEN: bindWorkerSecret('TURSO_API_TOKEN'),
