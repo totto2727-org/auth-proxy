@@ -14,6 +14,7 @@ import {
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { secretConfig } from './config.ts'
+import { AuthProxyPolicy } from './policy.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 
@@ -39,10 +40,6 @@ export interface TursoDbTokenProviderShape {
 export class TursoDbTokenProvider extends Context.Service<TursoDbTokenProvider, TursoDbTokenProviderShape>()(
   'auth-proxy/TursoDbTokenProvider',
 ) {}
-
-export interface TursoTokenClientOptions {
-  apiBaseUrl?: string | undefined
-}
 
 interface RequestTursoTokenInput {
   apiBaseUrl: string
@@ -92,34 +89,40 @@ const requestTursoDatabaseToken = ({
     }
   })
 
-export const TursoDbTokenProviderLive = (
-  options?: TursoTokenClientOptions,
-): Layer.Layer<TursoDbTokenProvider, never, HttpClient.HttpClient> =>
-  Layer.effect(
-    TursoDbTokenProvider,
-    Effect.gen(function* () {
-      const httpClient = yield* HttpClient.HttpClient
-      const cacheRef = yield* SynchronizedRef.make<Record<string, CachedTursoToken>>(Record.empty())
-      const apiBaseUrl = options?.apiBaseUrl ?? 'https://api.turso.tech'
+export const TursoDbTokenProviderLive: Layer.Layer<
+  TursoDbTokenProvider,
+  never,
+  HttpClient.HttpClient | AuthProxyPolicy
+> = Layer.effect(
+  TursoDbTokenProvider,
+  Effect.gen(function* () {
+    const httpClient = yield* HttpClient.HttpClient
+    const policy = yield* AuthProxyPolicy
+    const cacheRef = yield* SynchronizedRef.make<Record<string, CachedTursoToken>>(Record.empty())
 
-      const getDatabaseToken = (org: string, dbName: string): Effect.Effect<Redacted.Redacted, DomainProxyError> => {
-        const key = `${String.toLowerCase(org)}/${String.toLowerCase(dbName)}`
-        return SynchronizedRef.modifyEffect(cacheRef, (currentMap) =>
-          Effect.gen(function* () {
-            const nowMillis = yield* Clock.currentTimeMillis
-            const existing = Record.get(currentMap, key)
-            if (Option.isSome(existing) && existing.value.expiresAtMillis - tursoRefreshMarginMillis > nowMillis) {
-              return [existing.value.token, currentMap] as const
-            }
-            const fresh = yield* requestTursoDatabaseToken({ apiBaseUrl, dbName, httpClient, org })
-            return [fresh.token, Record.set(currentMap, key, fresh)] as const
-          }),
-        )
-      }
+    const getDatabaseToken = (org: string, dbName: string): Effect.Effect<Redacted.Redacted, DomainProxyError> => {
+      const key = `${String.toLowerCase(org)}/${String.toLowerCase(dbName)}`
+      return SynchronizedRef.modifyEffect(cacheRef, (currentMap) =>
+        Effect.gen(function* () {
+          const nowMillis = yield* Clock.currentTimeMillis
+          const existing = Record.get(currentMap, key)
+          if (Option.isSome(existing) && existing.value.expiresAtMillis - tursoRefreshMarginMillis > nowMillis) {
+            return [existing.value.token, currentMap] as const
+          }
+          const fresh = yield* requestTursoDatabaseToken({
+            apiBaseUrl: policy.tursoApiBaseUrl,
+            dbName,
+            httpClient,
+            org,
+          })
+          return [fresh.token, Record.set(currentMap, key, fresh)] as const
+        }),
+      )
+    }
 
-      return { getDatabaseToken }
-    }),
-  )
+    return { getDatabaseToken }
+  }),
+)
 
 export const TursoDbTokenProviderStatic = (token: string | Redacted.Redacted): Layer.Layer<TursoDbTokenProvider> =>
   Layer.succeed(TursoDbTokenProvider, {

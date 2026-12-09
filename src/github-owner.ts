@@ -3,8 +3,6 @@ import { Array, String } from 'effect'
 const startIndex = 0
 const wildcardSuffixLength = 1
 
-export const defaultGitHubAllowedOwners: string[] = ['totto2727', 'totto2727-*']
-
 export const matchesOwnerPattern = (owner: string, pattern: string): boolean => {
   const normalizedOwner = String.toLowerCase(String.trim(owner))
   const normalizedPattern = String.toLowerCase(String.trim(pattern))

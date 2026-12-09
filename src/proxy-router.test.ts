@@ -2,15 +2,18 @@ import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflar
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Match, Option, Predicate, Ref, Schema } from 'effect'
 import type { Scope } from 'effect'
+import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
-import { HttpClient, HttpClientResponse, HttpEffect, HttpServerResponse } from 'effect/http'
+import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
 import { createAuthProxyRuntime } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { dispatchProxyRequest } from './router.ts'
+import { AuthProxyPolicyLive } from './policy.ts'
+import type { AuthProxyPolicy } from './policy.ts'
+import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
 import { TursoDbTokenProviderStatic } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
@@ -119,11 +122,9 @@ const mockGraphQLHttpClient = HttpClient.make((request) => {
   return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(payload, { status: httpStatusOk })))
 })
 
-const makeTestHandler = (): Effect.Effect<
-  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
-  never,
-  Scope.Scope
-> =>
+const makeTestHandler = (
+  policyLayer?: Layer.Layer<AuthProxyPolicy>,
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const transportLayer = Layer.succeed(UpstreamTransport, {
@@ -144,12 +145,23 @@ const makeTestHandler = (): Effect.Effect<
           return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
         }),
     })
+    const routerConfigLayer = Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)
+    const foundationLayer = Layer.mergeAll(
+      policyLayer ?? AuthProxyPolicyLive,
+      SecureRandom.layerWebCrypto,
+      routerConfigLayer,
+    )
     const testLayer = Layer.mergeAll(
       configProviderLayerFromWorkerEnv(testEnv),
       GitHubAppTokenProviderStatic('ghs_app_installation_token'),
       TursoDbTokenProviderStatic('turso_short_lived_jwt'),
       Layer.succeed(HttpClient.HttpClient, mockGraphQLHttpClient),
+      Signature.layerWebCrypto,
+      ProxyRouterLive,
       transportLayer,
+    ).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness supplies foundation policy, router config, and SecureRandom layers.
+      Layer.provideMerge(foundationLayer),
     )
     const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
     yield* Effect.addFinalizer(() => runPromise(dispose))
@@ -188,7 +200,10 @@ describe('api token and turso proxies', () => {
           ['https://api.monid.ai/v1/monitors', 'GET', 'Bearer monid-token'],
           ['https://projektor-api.totto2727.dev/v1/issues', 'POST', 'Bearer projektor-token'],
           ['https://api.turso.tech/v1/databases', 'GET', 'Bearer turso-api-token'],
+          ['https://app-totto2727-ai.turso.io/v2', 'GET', 'Bearer turso_short_lived_jwt'],
           ['https://app-totto2727-ai.turso.io/v2/pipeline', 'POST', 'Bearer turso_short_lived_jwt'],
+          ['https://app-totto2727-ai.turso.io/v3', 'GET', 'Bearer turso_short_lived_jwt'],
+          ['https://app-totto2727-ai.turso.io/v3/pipeline', 'POST', 'Bearer turso_short_lived_jwt'],
         ]
 
         const statuses = yield* Effect.forEach(cases, ([url, method]) =>
@@ -240,10 +255,17 @@ describe('github git and rest proxy', () => {
           handler,
           new Request('https://github.com/torvalds/linux.git/git-receive-pack', { body: 'evil', method: 'POST' }),
         )
+        const blockedGithubWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://github.com/totto2727-org/auth-proxy/settings', { body: 'x', method: 'POST' }),
+        )
         const forwarded = yield* Ref.get(captured)
 
         expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk, httpStatusOk])
-        expect(blockedExternalPush.status).toBe(httpStatusForbidden)
+        expect([blockedExternalPush.status, blockedGithubWrite.status]).toStrictEqual([
+          httpStatusForbidden,
+          httpStatusForbidden,
+        ])
         expect(forwarded.map((item) => item.authorization)).toStrictEqual([
           expectedBasic('ghs_app_installation_token'),
           expectedBasic('ghs_app_installation_token'),
@@ -281,6 +303,13 @@ describe('github rest proxy', () => {
             method: 'POST',
           }),
         )
+        const allowedOrgWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/orgs/totto2727-org/repos', {
+            body: JSON.stringify({ name: 'new-repo' }),
+            method: 'POST',
+          }),
+        )
         const allowedUpload = yield* invokeWebHandler(
           handler,
           new Request('https://uploads.github.com/repos/totto2727-org/auth-proxy/releases/1/assets', {
@@ -295,6 +324,13 @@ describe('github rest proxy', () => {
             method: 'POST',
           }),
         )
+        const blockedExternalOrgWrite = yield* invokeWebHandler(
+          handler,
+          new Request('https://api.github.com/orgs/external-org/repos', {
+            body: JSON.stringify({ name: 'Blocked' }),
+            method: 'POST',
+          }),
+        )
         const blockedUserWrite = yield* invokeWebHandler(
           handler,
           new Request('https://api.github.com/user/repos', {
@@ -304,17 +340,20 @@ describe('github rest proxy', () => {
         )
         const forwarded = yield* Ref.get(captured)
 
-        expect([externalRead.status, allowedWrite.status, allowedUpload.status]).toStrictEqual([
+        expect([externalRead.status, allowedWrite.status, allowedOrgWrite.status, allowedUpload.status]).toStrictEqual([
+          httpStatusOk,
           httpStatusOk,
           httpStatusOk,
           httpStatusOk,
         ])
-        expect([blockedExternalWrite.status, blockedUserWrite.status]).toStrictEqual([
+        expect([blockedExternalWrite.status, blockedExternalOrgWrite.status, blockedUserWrite.status]).toStrictEqual([
+          httpStatusForbidden,
           httpStatusForbidden,
           httpStatusForbidden,
         ])
         expect(forwarded.map((item) => item.authorization)).toStrictEqual([
           'Bearer ghp_read_all_token',
+          'Bearer ghs_app_installation_token',
           'Bearer ghs_app_installation_token',
           'Bearer ghs_app_installation_token',
         ])
@@ -419,7 +458,9 @@ describe('gateway middleware and health routing', () => {
           return Effect.succeed(HttpClientResponse.fromWeb(request, tokenResponse))
         })
 
-        const runtime = createAuthProxyRuntime(testEnv, Layer.succeed(HttpClient.HttpClient, mockHttpClient))
+        const runtime = createAuthProxyRuntime(testEnv, {
+          httpClientLayer: Layer.succeed(HttpClient.HttpClient, mockHttpClient),
+        })
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
         const request = new Request('https://db-totto2727.turso.io/v2/pipeline', {
@@ -460,7 +501,9 @@ describe('shared AuthProxyRuntime token cache', () => {
           }),
         )
 
-        const runtime = createAuthProxyRuntime(testEnv, Layer.succeed(HttpClient.HttpClient, mockHttpClient))
+        const runtime = createAuthProxyRuntime(testEnv, {
+          httpClientLayer: Layer.succeed(HttpClient.HttpClient, mockHttpClient),
+        })
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
         const health = yield* invokeWebHandler(

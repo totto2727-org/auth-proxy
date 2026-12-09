@@ -1,12 +1,14 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { Context, Layer } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import { FetchHttpClient, HttpEffect } from 'effect/http'
+import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
-import { dispatchProxyRequest } from './router.ts'
+import { AuthProxyPolicyLive } from './policy.ts'
+import type { AuthProxyPolicy } from './policy.ts'
+import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
 import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { makeGatewayNextUpstreamTransport, UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
 
@@ -16,24 +18,32 @@ export interface AuthProxyRuntime {
   dispose: () => Promise<void>
 }
 
-// Single top-level composition root: explicitly wires every application layer in one flat pass.
-export const createAuthProxyRuntime = (
-  env: object,
-  httpClientLayer: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
-): AuthProxyRuntime => {
-  const signatureLayer = Signature.layerWebCrypto.pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root wires SecureRandom into WebCrypto Signature.
-    Layer.provide(SecureRandom.layerWebCrypto),
-  )
-  const appLayer = Layer.mergeAll(
+export interface AuthProxyRuntimeLayers {
+  httpClientLayer?: Layer.Layer<HttpClient.HttpClient> | undefined
+  policyLayer?: Layer.Layer<AuthProxyPolicy> | undefined
+}
+
+// Single top-level composition root: explicitly wires all foundation and service layers in one flat pass.
+export const createAuthProxyRuntime = (env: object, layers?: AuthProxyRuntimeLayers): AuthProxyRuntime => {
+  const foundationLayer = Layer.mergeAll(
     configProviderLayerFromWorkerEnv(env),
-    GitHubAppTokenProviderLive(),
-    TursoDbTokenProviderLive(),
-    UpstreamTransportFromHttpClient,
-  ).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies HttpClient and Signature to all application services.
-    Layer.provideMerge(Layer.mergeAll(httpClientLayer, signatureLayer)),
+    layers?.policyLayer ?? AuthProxyPolicyLive,
+    layers?.httpClientLayer ?? FetchHttpClient.layer,
+    SecureRandom.layerWebCrypto,
+    Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig),
   )
+
+  const appLayer = Layer.mergeAll(
+    Signature.layerWebCrypto,
+    GitHubAppTokenProviderLive,
+    TursoDbTokenProviderLive,
+    UpstreamTransportFromHttpClient,
+    ProxyRouterLive,
+  ).pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies all foundation layers in one flat pass.
+    Layer.provideMerge(foundationLayer),
+  )
+
   const webHandler = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, appLayer)
 
   return {

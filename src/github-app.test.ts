@@ -19,6 +19,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
+import { AuthProxyPolicyLive } from './policy.ts'
 
 const rsaModulusLength = 2048
 const jwtPartsCount = 3
@@ -116,18 +117,19 @@ const githubAppTestLayer = Layer.unwrap(
         GH_APP_PRIVATE_KEY: privateKeyPem,
       }),
     )
+    const mockDepsLayer = Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, mockHttpClient), AuthProxyPolicyLive)
     return Layer.mergeAll(
       configLayer,
-      GitHubAppTokenProviderLive(),
+      GitHubAppTokenProviderLive,
       Layer.succeed(GitHubAppMockRecorder, { tokenCalls }),
     ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient into GitHubAppTokenProviderLive.
-      Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttpClient)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient and AuthProxyPolicy into GitHubAppTokenProviderLive.
+      Layer.provide(mockDepsLayer),
     )
   }),
 ).pipe(
   // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides WebCrypto Signature for key generation and JWT signing.
-  Layer.provide(signatureTestLayer),
+  Layer.provideMerge(signatureTestLayer),
 )
 
 describe('github app dynamic installation lookup and cache', () => {

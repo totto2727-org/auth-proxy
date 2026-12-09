@@ -4,6 +4,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { httpStatusBadGateway, httpStatusOk } from './http-status.ts'
+import { AuthProxyPolicyLive, defaultAuthProxyPolicy } from './policy.ts'
 import { parseTursoDatabaseHost } from './turso-proxy.ts'
 import { TursoDbTokenProvider, TursoDbTokenProviderLive } from './turso-token.ts'
 
@@ -38,13 +39,14 @@ const tursoSuccessTestLayer = Layer.unwrap(
         )
       }),
     )
+    const mockDepsLayer = Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, mockHttpClient), AuthProxyPolicyLive)
     return Layer.mergeAll(
       tursoConfigLayer,
-      TursoDbTokenProviderLive(),
+      TursoDbTokenProviderLive,
       Layer.succeed(TursoMockRecorder, { callCount, capturedUrls }),
     ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient into TursoDbTokenProviderLive.
-      Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttpClient)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient and AuthProxyPolicy into TursoDbTokenProviderLive.
+      Layer.provide(mockDepsLayer),
     )
   }),
 )
@@ -53,18 +55,29 @@ const failingTursoHttpClient = HttpClient.make((request) =>
   Effect.succeed(HttpClientResponse.fromWeb(request, new Response('bad gateway', { status: httpStatusBadGateway }))),
 )
 
-const tursoFailureTestLayer = Layer.mergeAll(tursoConfigLayer, TursoDbTokenProviderLive()).pipe(
-  // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires failing HttpClient into TursoDbTokenProviderLive.
-  Layer.provide(Layer.succeed(HttpClient.HttpClient, failingTursoHttpClient)),
+const failingDepsLayer = Layer.mergeAll(
+  Layer.succeed(HttpClient.HttpClient, failingTursoHttpClient),
+  AuthProxyPolicyLive,
+)
+
+const tursoFailureTestLayer = Layer.mergeAll(tursoConfigLayer, TursoDbTokenProviderLive).pipe(
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires failing HttpClient and AuthProxyPolicy into TursoDbTokenProviderLive.
+  Layer.provide(failingDepsLayer),
 )
 
 describe('turso database host parsing', () => {
   layer(Layer.empty)('host parsing', (it) => {
     it.effect('parses database name and organization slug including hyphenated names', () =>
       Effect.sync(() => {
-        const personal = parseTursoDatabaseHost('my-app-db-totto2727.turso.io')
-        const aiGroup = parseTursoDatabaseHost('agent-state-totto2727-ai.turso.io')
-        const invalid = parseTursoDatabaseHost('invalid.example.com')
+        const personal = parseTursoDatabaseHost(
+          'my-app-db-totto2727.turso.io',
+          defaultAuthProxyPolicy.tursoOrganizations,
+        )
+        const aiGroup = parseTursoDatabaseHost(
+          'agent-state-totto2727-ai.turso.io',
+          defaultAuthProxyPolicy.tursoOrganizations,
+        )
+        const invalid = parseTursoDatabaseHost('invalid.example.com', defaultAuthProxyPolicy.tursoOrganizations)
 
         expect(Option.getOrUndefined(personal)).toStrictEqual({ dbName: 'my-app-db', org: 'totto2727' })
         expect(Option.getOrUndefined(aiGroup)).toStrictEqual({ dbName: 'agent-state', org: 'totto2727-ai' })

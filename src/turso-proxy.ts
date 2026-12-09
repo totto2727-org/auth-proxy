@@ -1,11 +1,10 @@
 import { Array, Effect, Option, Redacted, String } from 'effect'
+import { HttpRouter, HttpServerRequest } from 'effect/http'
 
 import { secretConfig } from './config.ts'
-import { makeDomainProxyError, makeProxyDecision, matchesHostPattern, withInjectedHeader } from './proxy.ts'
-import type { ProxyHandler } from './proxy.ts'
+import { AuthProxyPolicy } from './policy.ts'
+import { forwardWithInjectedHeader, makeDomainProxyError, resolveTargetUrl } from './proxy.ts'
 import { TursoDbTokenProvider } from './turso-token.ts'
-
-export const defaultTursoOrganizations: string[] = ['totto2727', 'totto2727-ai', 'totto2727-org']
 
 const tursoSuffix = '.turso.io'
 const hyphenSeparator = '-'
@@ -20,7 +19,7 @@ export interface TursoDatabaseTarget {
 
 export const parseTursoDatabaseHost = (
   hostname: string,
-  knownOrganizations: string[] = defaultTursoOrganizations,
+  knownOrganizations: string[],
 ): Option.Option<TursoDatabaseTarget> => {
   const normalized = String.toLowerCase(hostname)
   if (!String.endsWith(tursoSuffix)(normalized) || normalized.length <= tursoSuffix.length) {
@@ -49,57 +48,46 @@ export const parseTursoDatabaseHost = (
   return Option.some({ dbName, org })
 }
 
-const isTursoHttpsDataPlanePath = (pathname: string): boolean =>
-  pathname === '/v2' ||
-  String.startsWith('/v2/pipeline')(pathname) ||
-  pathname === '/v3' ||
-  String.startsWith('/v3/pipeline')(pathname)
-
-export const makeTursoProxy = (
-  knownOrganizations: string[] = defaultTursoOrganizations,
-): ProxyHandler<TursoDbTokenProvider> => ({
-  authorize: ({ request, targetUrl }) => {
-    const host = String.toLowerCase(targetUrl.hostname)
-    if (host === 'api.turso.tech') {
-      return Effect.gen(function* () {
-        const apiToken = yield* secretConfig('TURSO_API_TOKEN')
-        return makeProxyDecision.Forward({
-          headers: withInjectedHeader({
-            headerName: 'authorization',
-            headers: request.headers,
-            headerValue: `Bearer ${Redacted.value(apiToken)}`,
-            stripHeaders: ['authorization'],
-          }),
-        })
-      })
-    }
-    const parsed = parseTursoDatabaseHost(host, knownOrganizations)
-    if (Option.isNone(parsed)) {
-      return Effect.fail(
-        makeDomainProxyError.ProxyForbidden({
-          reason: `Could not parse Turso database target from host ${host}`,
-        }),
-      )
-    }
-    return Effect.gen(function* () {
-      const tokenProvider = yield* TursoDbTokenProvider
-      const jwt = yield* tokenProvider.getDatabaseToken(parsed.value.org, parsed.value.dbName)
-      return makeProxyDecision.Forward({
-        headers: withInjectedHeader({
-          headerName: 'authorization',
-          headers: request.headers,
-          headerValue: `Bearer ${Redacted.value(jwt)}`,
-          stripHeaders: ['authorization'],
-        }),
-      })
-    })
-  },
-  matches: ({ targetUrl }) => {
-    const host = String.toLowerCase(targetUrl.hostname)
-    if (host === 'api.turso.tech') {
-      return true
-    }
-    return matchesHostPattern(host, '*.turso.io') && isTursoHttpsDataPlanePath(targetUrl.pathname)
-  },
-  name: 'turso',
+const authorizeTursoDataPlane = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest
+  const policy = yield* AuthProxyPolicy
+  const targetUrl = resolveTargetUrl(request)
+  if (Option.isNone(targetUrl)) {
+    return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing Turso target URL' }))
+  }
+  const parsed = parseTursoDatabaseHost(targetUrl.value.hostname, policy.tursoOrganizations)
+  if (Option.isNone(parsed)) {
+    return yield* Effect.fail(
+      makeDomainProxyError.ProxyForbidden({
+        reason: `Could not parse Turso database target from host ${targetUrl.value.hostname}`,
+      }),
+    )
+  }
+  const tokenProvider = yield* TursoDbTokenProvider
+  const jwt = yield* tokenProvider.getDatabaseToken(parsed.value.org, parsed.value.dbName)
+  return yield* forwardWithInjectedHeader({
+    headerName: 'authorization',
+    headerValue: `Bearer ${Redacted.value(jwt)}`,
+  })
 })
+
+export const tursoPlatformRoutes = [
+  HttpRouter.route(
+    '*',
+    '/*',
+    Effect.gen(function* () {
+      const apiToken = yield* secretConfig('TURSO_API_TOKEN')
+      return yield* forwardWithInjectedHeader({
+        headerName: 'authorization',
+        headerValue: `Bearer ${Redacted.value(apiToken)}`,
+      })
+    }),
+  ),
+]
+
+export const tursoDataPlaneRoutes = [
+  HttpRouter.route('*', '/v2', authorizeTursoDataPlane),
+  HttpRouter.route('*', '/v2/pipeline/*', authorizeTursoDataPlane),
+  HttpRouter.route('*', '/v3', authorizeTursoDataPlane),
+  HttpRouter.route('*', '/v3/pipeline/*', authorizeTursoDataPlane),
+]
