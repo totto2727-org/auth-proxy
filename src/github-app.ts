@@ -14,7 +14,8 @@ import {
   String,
   SynchronizedRef,
 } from 'effect'
-import { Base64 } from 'effect/encoding'
+import { KeyFormat, Signature } from 'effect/crypto'
+import { Base64Url } from 'effect/encoding'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
 import { ghAppIdConfig, secretConfig } from './config.ts'
@@ -27,18 +28,7 @@ const jwtLifetimeSeconds = 540
 const tokenRefreshMarginMillis = 300_000
 const installationCacheTtlMillis = 600_000
 const millisPerSecond = 1000
-const derShortLengthLimit = 128
-const derOneByteLengthLimit = 256
-const byteBase = 256
-const derLongOneByteTag = 0x81
-const derLongTwoByteTag = 0x82
-const derSequenceTag = 0x30
-const derOctetStringTag = 0x04
-const zeroOffset = 0
 const textEncoder = new TextEncoder()
-
-// ASN.1 DER prefix for PKCS#8 PrivateKeyInfo version (0) + rsaEncryption OID (1.2.840.113549.1.1.1) + NULL.
-const pkcs8RsaHeaderBase64 = 'AgEAMA0GCSqGSIb3DQEBAQUA'
 
 const InstallationTokenResponse = Schema.Struct({
   expires_at: Schema.String,
@@ -77,106 +67,57 @@ export class GitHubAppTokenProvider extends Context.Service<GitHubAppTokenProvid
   'auth-proxy/GitHubAppTokenProvider',
 ) {}
 
-const encodeDerLength = (length: number): number[] => {
-  if (length < derShortLengthLimit) {
-    return [length]
-  }
-  if (length < derOneByteLengthLimit) {
-    return [derLongOneByteTag, length]
-  }
-  const highByte = Math.floor(length / byteBase) % byteBase
-  const lowByte = length % byteBase
-  return [derLongTwoByteTag, highByte, lowByte]
-}
-
-// GitHub Apps issue PKCS#1 ("BEGIN RSA PRIVATE KEY") PEM keys by default, while Web Crypto
-// SubtleCrypto.importKey("pkcs8") requires a PKCS#8 PrivateKeyInfo wrapper around the RSA key.
-const wrapPkcs1InPkcs8 = (pkcs1Der: Uint8Array): Effect.Effect<Uint8Array, DomainProxyError> => {
-  const headerDecoded = Base64.decode(pkcs8RsaHeaderBase64)
-  if (Result.isFailure(headerDecoded)) {
-    return Effect.fail(
-      makeDomainProxyError.GitHubAppAuthFailure({
-        cause: headerDecoded.failure,
-        message: 'Failed to decode PKCS#8 RSA header',
-      }),
-    )
-  }
-  const rsaHeaderBytes = headerDecoded.success
-  const privateKeyOctetHeader: number[] = [derOctetStringTag, ...encodeDerLength(pkcs1Der.length)]
-  const innerLength = rsaHeaderBytes.length + privateKeyOctetHeader.length + pkcs1Der.length
-  const outerHeader: number[] = [derSequenceTag, ...encodeDerLength(innerLength)]
-  const result = new Uint8Array(outerHeader.length + innerLength)
-  result.set(outerHeader, zeroOffset)
-  result.set(rsaHeaderBytes, outerHeader.length)
-  result.set(privateKeyOctetHeader, outerHeader.length + rsaHeaderBytes.length)
-  result.set(pkcs1Der, outerHeader.length + rsaHeaderBytes.length + privateKeyOctetHeader.length)
-  return Effect.succeed(result)
-}
-
-const decodePemPrivateKey = (pem: string): Effect.Effect<Uint8Array, DomainProxyError> => {
+// GitHub Apps issue PKCS#1 ("BEGIN RSA PRIVATE KEY") PEM keys by default, while some environments provide PKCS#8.
+const decodeGitHubPrivateKey = (
+  pem: string,
+): Effect.Effect<Signature.PrivateKey<Signature.RsaPkcs1v15>, DomainProxyError> => {
   const normalized = String.replaceAll('\r', '')(String.trim(pem))
-  const isPkcs1 = String.includes('BEGIN RSA PRIVATE KEY')(normalized)
-  const isPkcs8 = String.includes('BEGIN PRIVATE KEY')(normalized)
-  if (!isPkcs1 && !isPkcs8) {
-    return Effect.fail(
-      makeDomainProxyError.GitHubAppAuthFailure({
-        cause: undefined,
-        message: 'Unsupported GitHub App private key PEM format',
-      }),
+  if (String.includes('BEGIN RSA PRIVATE KEY')(normalized)) {
+    return KeyFormat.decodePrivate(KeyFormat.pem(KeyFormat.pkcs1), Signature.rsaPkcs1v15Sha256, normalized).pipe(
+      Effect.mapError((cause) =>
+        makeDomainProxyError.GitHubAppAuthFailure({
+          cause,
+          message: 'Failed to decode PKCS#1 GitHub App private key',
+        }),
+      ),
     )
   }
-  const bodyLines = Array.filter(String.split('\n')(normalized), (line) => !String.startsWith('-----')(line))
-  const base64Body = Array.join(bodyLines, '')
-  const decoded = Base64.decode(base64Body)
-  if (Result.isFailure(decoded)) {
-    return Effect.fail(
-      makeDomainProxyError.GitHubAppAuthFailure({
-        cause: decoded.failure,
-        message: 'Failed to decode GitHub App private key base64',
-      }),
+  if (String.includes('BEGIN PRIVATE KEY')(normalized)) {
+    return KeyFormat.decodePrivate(KeyFormat.pem(KeyFormat.pkcs8), Signature.rsaPkcs1v15Sha256, normalized).pipe(
+      Effect.mapError((cause) =>
+        makeDomainProxyError.GitHubAppAuthFailure({
+          cause,
+          message: 'Failed to decode PKCS#8 GitHub App private key',
+        }),
+      ),
     )
   }
-  return isPkcs1 ? wrapPkcs1InPkcs8(decoded.success) : Effect.succeed(decoded.success)
+  return Effect.fail(
+    makeDomainProxyError.GitHubAppAuthFailure({
+      cause: undefined,
+      message: 'Unsupported GitHub App private key PEM format',
+    }),
+  )
 }
 
-const encodeBase64Url = (input: string | Uint8Array): string => {
-  const encoded = Base64.encode(input)
-  return String.replaceAll('=', '')(String.replaceAll('/', '_')(String.replaceAll('+', '-')(encoded)))
+interface SignGitHubAppJwtInput {
+  signatureService: Context.Service.Shape<typeof Signature.Signature>
+  appId: string
+  privateKeyPem: string
+  nowMillis: number
 }
 
-const signRs256 = (pkcs8Bytes: Uint8Array, signingInput: string): Effect.Effect<Uint8Array, DomainProxyError> =>
-  Effect.tryPromise({
-    catch: (cause) => makeDomainProxyError.GitHubAppAuthFailure({ cause, message: 'Failed to sign GitHub App JWT' }),
-    try: async () => {
-      const keyBuffer = new Uint8Array(pkcs8Bytes).buffer
-      // oxlint-disable-next-line rules/no-raw-crypto -- Web Crypto SubtleCrypto is required for RS256 JWT signing in Cloudflare Workers.
-      const cryptoKey = await globalThis.crypto.subtle.importKey(
-        'pkcs8',
-        keyBuffer,
-        { hash: 'SHA-256', name: 'RSASSA-PKCS1-v1_5' },
-        false,
-        ['sign'],
-      )
-      // oxlint-disable-next-line rules/no-raw-crypto -- Web Crypto SubtleCrypto is required for RS256 JWT signing in Cloudflare Workers.
-      const signed = await globalThis.crypto.subtle.sign(
-        'RSASSA-PKCS1-v1_5',
-        cryptoKey,
-        textEncoder.encode(signingInput),
-      )
-      return new Uint8Array(signed)
-    },
-  })
-
-export const createGitHubAppJwt = (
-  appId: string,
-  privateKeyPem: string,
-  nowMillis: number,
-): Effect.Effect<string, DomainProxyError> =>
+const signGitHubAppJwt = ({
+  appId,
+  nowMillis,
+  privateKeyPem,
+  signatureService,
+}: SignGitHubAppJwtInput): Effect.Effect<string, DomainProxyError> =>
   Effect.gen(function* () {
-    const pkcs8Bytes = yield* decodePemPrivateKey(privateKeyPem)
+    const privateKey = yield* decodeGitHubPrivateKey(privateKeyPem)
     const nowSeconds = Math.floor(nowMillis / millisPerSecond)
-    const header = encodeBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-    const payload = encodeBase64Url(
+    const header = Base64Url.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
+    const payload = Base64Url.encode(
       JSON.stringify({
         exp: nowSeconds + jwtLifetimeSeconds,
         iat: nowSeconds - jwtIssuedAtSkewSeconds,
@@ -184,8 +125,25 @@ export const createGitHubAppJwt = (
       }),
     )
     const signingInput = `${header}.${payload}`
-    const signature = yield* signRs256(pkcs8Bytes, signingInput)
-    return `${signingInput}.${encodeBase64Url(signature)}`
+    const signed = yield* signatureService.sign(privateKey, textEncoder.encode(signingInput)).pipe(
+      Effect.mapError((cause) =>
+        makeDomainProxyError.GitHubAppAuthFailure({
+          cause,
+          message: 'Failed to sign GitHub App JWT',
+        }),
+      ),
+    )
+    return `${signingInput}.${Base64Url.encode(signed)}`
+  })
+
+export const createGitHubAppJwt = (
+  appId: string,
+  privateKeyPem: string,
+  nowMillis: number,
+): Effect.Effect<string, DomainProxyError, Signature.Signature> =>
+  Effect.gen(function* () {
+    const signatureService = yield* Signature.Signature
+    return yield* signGitHubAppJwt({ appId, nowMillis, privateKeyPem, signatureService })
   })
 
 const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyError> => {
@@ -200,7 +158,9 @@ const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyErr
     : Effect.succeed(DateTime.toEpochMillis(parsed.value))
 }
 
-const signCurrentAppJwt = (): Effect.Effect<string, DomainProxyError> =>
+const signCurrentAppJwt = (
+  signatureService: Context.Service.Shape<typeof Signature.Signature>,
+): Effect.Effect<string, DomainProxyError> =>
   Effect.gen(function* () {
     const [appId, privateKey] = yield* Effect.all([ghAppIdConfig, secretConfig('GH_APP_PRIVATE_KEY')]).pipe(
       Effect.mapError((cause) =>
@@ -211,7 +171,12 @@ const signCurrentAppJwt = (): Effect.Effect<string, DomainProxyError> =>
       ),
     )
     const nowMillis = yield* Clock.currentTimeMillis
-    return yield* createGitHubAppJwt(appId, Redacted.value(privateKey), nowMillis)
+    return yield* signGitHubAppJwt({
+      appId,
+      nowMillis,
+      privateKeyPem: Redacted.value(privateKey),
+      signatureService,
+    })
   })
 
 const githubAppHeaders = (jwt: string): Record<string, string> => ({
@@ -224,9 +189,10 @@ const githubAppHeaders = (jwt: string): Record<string, string> => ({
 const fetchInstallationsByOwner = (
   apiBaseUrl: string,
   httpClient: HttpClient.HttpClient,
+  signatureService: Context.Service.Shape<typeof Signature.Signature>,
 ): Effect.Effect<InstallationsCache, DomainProxyError> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt()
+    const jwt = yield* signCurrentAppJwt(signatureService)
     const request = HttpClientRequest.get(`${apiBaseUrl}/app/installations?per_page=100`).pipe(
       HttpClientRequest.setHeaders(githubAppHeaders(jwt)),
     )
@@ -256,15 +222,17 @@ interface RequestInstallationTokenInput {
   apiBaseUrl: string
   installationId: number
   httpClient: HttpClient.HttpClient
+  signatureService: Context.Service.Shape<typeof Signature.Signature>
 }
 
 const requestInstallationToken = ({
   apiBaseUrl,
   httpClient,
   installationId,
+  signatureService,
 }: RequestInstallationTokenInput): Effect.Effect<CachedToken, DomainProxyError> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt()
+    const jwt = yield* signCurrentAppJwt(signatureService)
     const endpoint = `${apiBaseUrl}/app/installations/${installationId}/access_tokens`
     const request = HttpClientRequest.post(endpoint).pipe(HttpClientRequest.setHeaders(githubAppHeaders(jwt)))
     const decoded = yield* httpClient.execute(request).pipe(
@@ -291,11 +259,12 @@ export interface GitHubAppClientOptions {
 
 export const GitHubAppTokenProviderLive = (
   options?: GitHubAppClientOptions,
-): Layer.Layer<GitHubAppTokenProvider, never, HttpClient.HttpClient> =>
+): Layer.Layer<GitHubAppTokenProvider, never, HttpClient.HttpClient | Signature.Signature> =>
   Layer.effect(
     GitHubAppTokenProvider,
     Effect.gen(function* () {
       const httpClient = yield* HttpClient.HttpClient
+      const signatureService = yield* Signature.Signature
       const installationsRef = yield* SynchronizedRef.make<Option.Option<InstallationsCache>>(Option.none())
       const tokensRef = yield* SynchronizedRef.make<Record<string, CachedToken>>(Record.empty())
       const apiBaseUrl = options?.apiBaseUrl ?? 'https://api.github.com'
@@ -313,7 +282,7 @@ export const GitHubAppTokenProviderLive = (
                 return [cached.value, current] as const
               }
             }
-            const refreshed = yield* fetchInstallationsByOwner(apiBaseUrl, httpClient)
+            const refreshed = yield* fetchInstallationsByOwner(apiBaseUrl, httpClient, signatureService)
             const found = Record.get(refreshed.byOwner, normalizedOwner)
             if (Option.isNone(found)) {
               return yield* Effect.fail(
@@ -343,7 +312,12 @@ export const GitHubAppTokenProviderLive = (
               return [existing.value.token, currentMap] as const
             }
             const installationId = yield* resolveInstallationId(normalizedOwner)
-            const fresh = yield* requestInstallationToken({ apiBaseUrl, httpClient, installationId })
+            const fresh = yield* requestInstallationToken({
+              apiBaseUrl,
+              httpClient,
+              installationId,
+              signatureService,
+            })
             return [fresh.token, Record.set(currentMap, normalizedOwner, fresh)] as const
           }),
         )

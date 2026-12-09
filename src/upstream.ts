@@ -132,27 +132,28 @@ const resolveGatewayBody = (
 
 // Cloudflare Gateway Forward requires calling next(request) at most once with a native Request.
 // Traffic traverses Gateway egress and TLS without buffering the request or response stream.
-export const UpstreamTransportFromGatewayNext = (
+export const makeGatewayNextUpstreamTransport = (
   continueToUpstream: GatewayMiddlewareNext,
   originalRequest: Request,
-): Layer.Layer<UpstreamTransport> =>
-  Layer.succeed(UpstreamTransport, {
-    forward: ({ bodyOverride, headers, request }) => {
-      const sanitized = stripHopByHopHeaders(headers)
-      const nativeHeaders = new globalThis.Headers(toStringHeaderEntries(sanitized))
-      const body = resolveGatewayBody(request.method, bodyOverride, originalRequest)
-      const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
-        ? { body, duplex: 'half', headers: nativeHeaders, method: request.method }
-        : { headers: nativeHeaders, method: request.method }
-      const forwarded = new Request(originalRequest.url, init)
-      return Effect.tryPromise({
-        catch: (cause) =>
-          makeUpstreamError.UpstreamFailure({
-            cause,
-            message: 'Cloudflare Gateway next() forwarding failed',
-          }),
-        // oxlint-disable-next-line typescript/promise-function-async -- Effect.tryPromise consumes the Promise directly without redundant async/await.
-        try: () => continueToUpstream(forwarded),
-      }).pipe(Effect.map((response) => HttpServerResponse.raw(response)))
-    },
-  })
+): UpstreamTransportShape => ({
+  forward: ({ bodyOverride, headers, request }) => {
+    const sanitized = stripHopByHopHeaders(headers)
+    const nativeHeaders = new globalThis.Headers(toStringHeaderEntries(sanitized))
+    const body = resolveGatewayBody(request.method, bodyOverride, originalRequest)
+    const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
+      ? { body, duplex: 'half', headers: nativeHeaders, method: request.method }
+      : { headers: nativeHeaders, method: request.method }
+    const forwarded = new Request(originalRequest.url, init)
+    return Effect.tryPromise({
+      catch: (cause) =>
+        makeUpstreamError.UpstreamFailure({
+          cause,
+          message: 'Cloudflare Gateway next() forwarding failed',
+        }),
+      try: async () => {
+        const response = await continueToUpstream(forwarded)
+        return response
+      },
+    }).pipe(Effect.map((response) => HttpServerResponse.raw(response)))
+  },
+})

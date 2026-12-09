@@ -27,14 +27,20 @@ Worker name: `auth-proxy` (`GH_APP_ID` bound as `plain_text`, plus 7 Worker Secr
 
 `.github/workflows/deploy.yml` runs `vp run deploy` (`ALCHEMY_STAGE=production alchemy deploy --stage production --yes --no-input`) on pushes to `main` (or via `workflow_dispatch`), using Alchemy's encrypted Cloudflare state store (`Cloudflare.state()`).
 
-Configure the GitHub `production` environment with:
+Configure the GitHub `production` environment (`Settings -> Environments -> production`):
 
-- **Variables (`vars`)**:
-  - `CLOUDFLARE_ACCOUNT_ID`, `GH_APP_ID` (required)
-  - `GITHUB_ALLOWED_OWNERS`, `MONID_HOSTS`, `PROJEKTOR_HOSTS`, `TURSO_ORGANIZATIONS` (optional overrides)
-- **Secrets (`secrets`)**:
-  - `CLOUDFLARE_API_TOKEN` (Cloudflare Workers + Alchemy state permissions)
-  - `GH_APP_PRIVATE_KEY`, `GH_READ_ALL_TOKEN`, `CLOUDFLARE_BROWSER_RUN_TOKEN`, `CONTEXT7_API_KEY`, `MONID_API_KEY`, `PROJEKTOR_API_TOKEN`, `TURSO_API_TOKEN`
+| Name                           | Kind       | Purpose                                                             |
+| ------------------------------ | ---------- | ------------------------------------------------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID`        | `Variable` | Target Cloudflare account ID for Alchemy deployment and state store |
+| `GH_APP_ID`                    | `Variable` | Numeric GitHub App ID for minting installation tokens               |
+| `CLOUDFLARE_API_TOKEN`         | `Secret`   | Cloudflare API token with Workers and Alchemy state permissions     |
+| `GH_APP_PRIVATE_KEY`           | `Secret`   | Multi-line PEM private key for signing GitHub App JWTs              |
+| `GH_READ_ALL_TOKEN`            | `Secret`   | Read-only fine-grained PAT fallback for pure read GitHub requests   |
+| `CLOUDFLARE_BROWSER_RUN_TOKEN` | `Secret`   | Scoped Bearer token for Cloudflare Browser Run API                  |
+| `CONTEXT7_API_KEY`             | `Secret`   | Scoped Bearer token for Context7 API / MCP                          |
+| `MONID_API_KEY`                | `Secret`   | Scoped Bearer token for Monid API (`api.monid.ai`)                  |
+| `PROJEKTOR_API_TOKEN`          | `Secret`   | Scoped Bearer token for Projektor API                               |
+| `TURSO_API_TOKEN`              | `Secret`   | Turso Platform API token for minting short-lived database JWTs      |
 
 For step-by-step instructions on creating and registering the GitHub App and `GH_READ_ALL_TOKEN`, see [docs/github-credentials.md](docs/github-credentials.md).
 

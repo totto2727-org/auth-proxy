@@ -1,4 +1,4 @@
-import { Array, Config, ConfigProvider, Option, Predicate, Record, Redacted, Result, Schema } from 'effect'
+import { Config, ConfigProvider, Effect, Predicate, Redacted, Schema, String } from 'effect'
 import type { Layer } from 'effect'
 
 export const secretNames = [
@@ -9,7 +9,6 @@ export const secretNames = [
   'MONID_API_KEY',
   'PROJEKTOR_API_TOKEN',
   'TURSO_API_TOKEN',
-  'AGENT_MARKER_TOKEN',
 ] as const
 
 export type SecretName = (typeof secretNames)[number]
@@ -22,38 +21,24 @@ export const ghAppIdConfig: Config.Config<string> = Config.schema(NonEmptyTrimme
 export const secretConfig = (name: SecretName): Config.Config<Redacted.Redacted> =>
   Config.schema(NonEmptySecretSchema, name)
 
-export const optionalSecretConfig = (name: SecretName): Config.Config<Option.Option<Redacted.Redacted>> =>
-  Config.option(secretConfig(name))
-
-const optionalStringListConfig = (name: string): Config.Config<string[] | undefined> =>
-  Config.option(Config.Array(NonEmptyTrimmedString, name)).pipe(
-    Config.map((maybeItems) =>
-      Option.isSome(maybeItems) && !Array.isReadonlyArrayEmpty(maybeItems.value) ? [...maybeItems.value] : undefined,
-    ),
-  )
-
-export const runtimeRoutingConfig = Config.all({
-  githubAllowedOwners: optionalStringListConfig('GITHUB_ALLOWED_OWNERS'),
-  githubAllowedRepos: optionalStringListConfig('GITHUB_ALLOWED_REPOS'),
-  monidHosts: optionalStringListConfig('MONID_HOSTS'),
-  projektorHosts: optionalStringListConfig('PROJEKTOR_HOSTS'),
-  requireMarkerForBrowserTraffic: Config.Boolean('REQUIRE_MARKER_FOR_BROWSER_TRAFFIC').pipe(Config.withDefault(false)),
-  tursoOrganizations: optionalStringListConfig('TURSO_ORGANIZATIONS'),
-})
-
-export const configProviderFromWorkerEnv = (env: Record<string, unknown>): ConfigProvider.ConfigProvider => {
-  const stringEntries = Array.filterMap(Record.toEntries(env), ([key, value]) => {
-    if (Predicate.isString(value)) {
-      return Result.succeed([key, value] as [string, string])
-    }
-    if (Redacted.isRedacted(value)) {
-      const inner = Redacted.value(value)
-      return Predicate.isString(inner) ? Result.succeed([key, inner] as [string, string]) : Result.failVoid
-    }
-    return Result.failVoid
-  })
-  return ConfigProvider.fromEnvRecord(Record.fromEntries(stringEntries))
+const extractEnvString = (raw: unknown): string | undefined => {
+  if (Predicate.isString(raw)) {
+    return raw
+  }
+  if (Redacted.isRedacted(raw)) {
+    const inner = Redacted.value(raw)
+    return Predicate.isString(inner) ? inner : undefined
+  }
+  return undefined
 }
 
-export const configProviderLayerFromWorkerEnv = (env: Record<string, unknown>): Layer.Layer<never> =>
+export const configProviderFromWorkerEnv = (env: object): ConfigProvider.ConfigProvider =>
+  ConfigProvider.make((path) => {
+    const value = extractEnvString(Reflect.get(env, path.join('_')))
+    return Effect.succeed(
+      Predicate.isString(value) && !String.isEmpty(value) ? ConfigProvider.makeValue(value) : undefined,
+    )
+  })
+
+export const configProviderLayerFromWorkerEnv = (env: object): Layer.Layer<never> =>
   ConfigProvider.layer(configProviderFromWorkerEnv(env))
