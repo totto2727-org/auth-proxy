@@ -23,25 +23,27 @@ export interface AuthProxyRuntimeLayers {
   policyLayer?: Layer.Layer<AuthProxyPolicy> | undefined
 }
 
-// Single top-level composition root: explicitly wires all foundation and service layers in one flat pass.
+// Single top-level composition root: explicitly wires every application layer in one pipeline.
 export const createAuthProxyRuntime = (env: object, layers?: AuthProxyRuntimeLayers): AuthProxyRuntime => {
-  const foundationLayer = Layer.mergeAll(
-    configProviderLayerFromWorkerEnv(env),
-    layers?.policyLayer ?? AuthProxyPolicyLive,
-    layers?.httpClientLayer ?? FetchHttpClient.layer,
-    SecureRandom.layerWebCrypto,
-    Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig),
-  )
-
-  const appLayer = Layer.mergeAll(
-    Signature.layerWebCrypto,
-    GitHubAppTokenProviderLive,
-    TursoDbTokenProviderLive,
-    UpstreamTransportFromHttpClient,
-    ProxyRouterLive,
-  ).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies all foundation layers in one flat pass.
-    Layer.provideMerge(foundationLayer),
+  const appLayer = ProxyRouterLive.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
+    Layer.provideMerge(GitHubAppTokenProviderLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides TursoDbTokenProviderLive.
+    Layer.provideMerge(TursoDbTokenProviderLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
+    Layer.provideMerge(UpstreamTransportFromHttpClient),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.
+    Layer.provideMerge(Signature.layerWebCrypto),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto SecureRandom.
+    Layer.provideMerge(SecureRandom.layerWebCrypto),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides HttpClient.
+    Layer.provideMerge(layers?.httpClientLayer ?? FetchHttpClient.layer),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides AuthProxyPolicy.
+    Layer.provideMerge(layers?.policyLayer ?? AuthProxyPolicyLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
+    Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Worker env ConfigProvider.
+    Layer.provideMerge(configProviderLayerFromWorkerEnv(env)),
   )
 
   const webHandler = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, appLayer)

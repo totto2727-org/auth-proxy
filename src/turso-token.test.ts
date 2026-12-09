@@ -39,14 +39,17 @@ const tursoSuccessTestLayer = Layer.unwrap(
         )
       }),
     )
-    const mockDepsLayer = Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, mockHttpClient), AuthProxyPolicyLive)
-    return Layer.mergeAll(
-      tursoConfigLayer,
-      TursoDbTokenProviderLive,
-      Layer.succeed(TursoMockRecorder, { callCount, capturedUrls }),
-    ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient and AuthProxyPolicy into TursoDbTokenProviderLive.
-      Layer.provide(mockDepsLayer),
+    const mockHttpClientLayer = Layer.succeed(HttpClient.HttpClient, mockHttpClient)
+    const recorderLayer = Layer.succeed(TursoMockRecorder, { callCount, capturedUrls })
+    return TursoDbTokenProviderLive.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides mock recorder.
+      Layer.provideMerge(recorderLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides mock HttpClient.
+      Layer.provideMerge(mockHttpClientLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides AuthProxyPolicyLive.
+      Layer.provideMerge(AuthProxyPolicyLive),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides Turso ConfigProvider.
+      Layer.provideMerge(tursoConfigLayer),
     )
   }),
 )
@@ -55,14 +58,13 @@ const failingTursoHttpClient = HttpClient.make((request) =>
   Effect.succeed(HttpClientResponse.fromWeb(request, new Response('bad gateway', { status: httpStatusBadGateway }))),
 )
 
-const failingDepsLayer = Layer.mergeAll(
-  Layer.succeed(HttpClient.HttpClient, failingTursoHttpClient),
-  AuthProxyPolicyLive,
-)
-
-const tursoFailureTestLayer = Layer.mergeAll(tursoConfigLayer, TursoDbTokenProviderLive).pipe(
-  // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires failing HttpClient and AuthProxyPolicy into TursoDbTokenProviderLive.
-  Layer.provide(failingDepsLayer),
+const tursoFailureTestLayer = TursoDbTokenProviderLive.pipe(
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides failing HttpClient.
+  Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, failingTursoHttpClient)),
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides AuthProxyPolicyLive.
+  Layer.provideMerge(AuthProxyPolicyLive),
+  // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides Turso ConfigProvider.
+  Layer.provideMerge(tursoConfigLayer),
 )
 
 describe('turso database host parsing', () => {

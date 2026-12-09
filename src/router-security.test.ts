@@ -53,23 +53,25 @@ const makeSecurityTestHandler = (
           return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
         }),
     })
-    const routerConfigLayer = Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)
-    const foundationLayer = Layer.mergeAll(
-      policyLayer ?? AuthProxyPolicyLive,
-      SecureRandom.layerWebCrypto,
-      routerConfigLayer,
-    )
-    const testLayer = Layer.mergeAll(
-      configProviderLayerFromWorkerEnv(testEnv),
-      GitHubAppTokenProviderStatic('ghs_app_installation_token'),
-      TursoDbTokenProviderStatic('turso_short_lived_jwt'),
-      Layer.succeed(HttpClient.HttpClient, noopHttpClient),
-      Signature.layerWebCrypto,
-      ProxyRouterLive,
-      transportLayer,
-    ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness supplies foundation policy, router config, and SecureRandom layers.
-      Layer.provideMerge(foundationLayer),
+    const testLayer = ProxyRouterLive.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
+      Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static Turso DB token provider.
+      Layer.provideMerge(TursoDbTokenProviderStatic('turso_short_lived_jwt')),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides noop HttpClient.
+      Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, noopHttpClient)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
+      Layer.provideMerge(Signature.layerWebCrypto),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto SecureRandom.
+      Layer.provideMerge(SecureRandom.layerWebCrypto),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
+      Layer.provideMerge(transportLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides AuthProxyPolicy.
+      Layer.provideMerge(policyLayer ?? AuthProxyPolicyLive),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
+      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides test env ConfigProvider.
+      Layer.provideMerge(configProviderLayerFromWorkerEnv(testEnv)),
     )
     const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
     yield* Effect.addFinalizer(() => runPromise(dispose))
