@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Ref } from 'effect'
+import { Effect, Layer, Redacted, Ref } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
@@ -9,7 +9,7 @@ import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicy, AuthProxyPolicyLive, defaultAuthProxyPolicy } from './policy.ts'
 import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { TursoDbTokenProviderStatic } from './turso-token.ts'
+import { TursoDbTokenProvider } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
 const longRepoNameLength = 100
@@ -43,9 +43,14 @@ const noopHttpClient = HttpClient.make((request) =>
 
 const makeSecurityTestHandler = (
   policyLayer?: Layer.Layer<AuthProxyPolicy>,
-): Effect.Effect<{ authorizations: Ref.Ref<(string | undefined)[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<
+  { authorizations: Ref.Ref<(string | undefined)[]>; handler: WebRequestHandler; tursoTargets: Ref.Ref<string[]> },
+  never,
+  Scope.Scope
+> =>
   Effect.gen(function* () {
     const authorizations = yield* Ref.make<(string | undefined)[]>([])
+    const tursoTargets = yield* Ref.make<string[]>([])
     const transportLayer = Layer.succeed(UpstreamTransport, {
       forward: ({ headers }) =>
         Effect.gen(function* () {
@@ -53,11 +58,17 @@ const makeSecurityTestHandler = (
           return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
         }),
     })
+    const tursoProviderLayer = Layer.succeed(TursoDbTokenProvider, {
+      getDatabaseToken: (org, dbName) =>
+        Ref.update(tursoTargets, (items) => [...items, `${org}/${dbName}`]).pipe(
+          Effect.as(Redacted.make('turso_short_lived_jwt')),
+        ),
+    })
     const testLayer = ProxyRouterLive.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
       Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static Turso DB token provider.
-      Layer.provideMerge(TursoDbTokenProviderStatic('turso_short_lived_jwt')),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides recording Turso DB token provider.
+      Layer.provideMerge(tursoProviderLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides noop HttpClient.
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, noopHttpClient)),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
@@ -75,7 +86,7 @@ const makeSecurityTestHandler = (
     )
     const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
     yield* Effect.addFinalizer(() => runPromise(dispose))
-    return { authorizations, handler }
+    return { authorizations, handler, tursoTargets }
   })
 
 describe('http router security hardening', () => {
@@ -145,15 +156,15 @@ describe('http router security hardening', () => {
 })
 
 describe('auth proxy policy layer override', () => {
-  it.effect('allows overriding routing and authorization rules via AuthProxyPolicy layer', () =>
+  it.effect('allows overriding GitHub owner and Turso organization rules via AuthProxyPolicy layer', () =>
     Effect.scoped(
       Effect.gen(function* () {
         const customPolicyLayer = Layer.succeed(AuthProxyPolicy, {
           ...defaultAuthProxyPolicy,
           githubAllowedOwners: ['custom-owner'],
-          monidHosts: ['custom-monid.example.com'],
+          tursoOrganizations: ['custom-org-sub'],
         })
-        const { authorizations, handler } = yield* makeSecurityTestHandler(customPolicyLayer)
+        const { authorizations, handler, tursoTargets } = yield* makeSecurityTestHandler(customPolicyLayer)
 
         const blockedDefaultOwner = yield* invokeWebHandler(
           handler,
@@ -169,23 +180,20 @@ describe('auth proxy policy layer override', () => {
             method: 'POST',
           }),
         )
-        const blockedDefaultMonid = yield* invokeWebHandler(
+        const customTursoOrg = yield* invokeWebHandler(
           handler,
-          new Request('https://api.monid.ai/v1/monitors', { method: 'GET' }),
-        )
-        const allowedCustomMonid = yield* invokeWebHandler(
-          handler,
-          new Request('https://custom-monid.example.com/v1/monitors', { method: 'GET' }),
+          new Request('https://my-db-custom-org-sub.turso.io/v2/pipeline', { method: 'POST' }),
         )
         const forwardedAuths = yield* Ref.get(authorizations)
+        const capturedTursoTargets = yield* Ref.get(tursoTargets)
 
-        expect([
-          blockedDefaultOwner.status,
-          allowedCustomOwner.status,
-          blockedDefaultMonid.status,
-          allowedCustomMonid.status,
-        ]).toStrictEqual([httpStatusForbidden, httpStatusOk, httpStatusForbidden, httpStatusOk])
-        expect(forwardedAuths).toStrictEqual(['Bearer ghs_app_installation_token', 'Bearer monid-token'])
+        expect([blockedDefaultOwner.status, allowedCustomOwner.status, customTursoOrg.status]).toStrictEqual([
+          httpStatusForbidden,
+          httpStatusOk,
+          httpStatusOk,
+        ])
+        expect(forwardedAuths).toStrictEqual(['Bearer ghs_app_installation_token', 'Bearer turso_short_lived_jwt'])
+        expect(capturedTursoTargets).toStrictEqual(['custom-org-sub/my-db'])
       }),
     ),
   )

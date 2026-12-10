@@ -1,4 +1,4 @@
-import { Array, Context, Effect, Layer, Option, Record, String } from 'effect'
+import { Context, Effect, Layer, Option, Record, String } from 'effect'
 import type { Scope } from 'effect'
 import type { Signature } from 'effect/crypto'
 import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
@@ -8,7 +8,7 @@ import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes }
 import type { GitHubAppTokenProvider } from './github-app.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
 import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
-import { AuthProxyPolicy } from './policy.ts'
+import type { AuthProxyPolicy } from './policy.ts'
 import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
 import type { ProxyRouteError } from './proxy.ts'
 import { tursoDataPlaneRoutes, tursoPlatformRoutes } from './turso-proxy.ts'
@@ -16,7 +16,7 @@ import type { TursoDbTokenProvider } from './turso-token.ts'
 import type { UpstreamTransport } from './upstream.ts'
 
 const maxRouteParamLength = 512
-const wildcardPrefixLength = 1
+const tursoDataPlaneSuffix = '.turso.io'
 
 export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
   ...FindMyWay.strictConfig,
@@ -49,16 +49,6 @@ export interface ProxyRouterShape {
 
 export class ProxyRouter extends Context.Service<ProxyRouter, ProxyRouterShape>()('auth-proxy/ProxyRouter') {}
 
-const matchesHostPattern = (hostname: string, pattern: string): boolean => {
-  const normalizedHost = String.toLowerCase(hostname)
-  const normalizedPattern = String.toLowerCase(pattern)
-  if (String.startsWith('*.')(normalizedPattern)) {
-    const suffix = String.slice(wildcardPrefixLength)(normalizedPattern)
-    return String.endsWith(suffix)(normalizedHost) && normalizedHost.length > suffix.length
-  }
-  return normalizedHost === normalizedPattern
-}
-
 const workerDirectRoutes = [
   HttpRouter.route(
     'GET',
@@ -74,11 +64,9 @@ const compileRoutes = (
   routes: HttpRouter.Route<ProxyRouteError, ProxyRouteServices>[],
 ): Effect.Effect<CompiledHostEffect, never, Scope.Scope> => HttpRouter.toHttpEffect(HttpRouter.addAll(routes))
 
-export const ProxyRouterLive: Layer.Layer<ProxyRouter, never, AuthProxyPolicy> = Layer.effect(
+export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
   ProxyRouter,
   Effect.gen(function* () {
-    const policy = yield* AuthProxyPolicy
-
     const githubWebHandler = yield* compileRoutes(githubDotComRoutes)
     const githubApiHandler = yield* compileRoutes(githubApiRoutes)
     const githubUploadsHandler = yield* compileRoutes(githubUploadsRoutes)
@@ -90,41 +78,28 @@ export const ProxyRouterLive: Layer.Layer<ProxyRouter, never, AuthProxyPolicy> =
     const projektorHandler = yield* compileRoutes(projektorRoutes)
     const workerDirectHandler = yield* compileRoutes(workerDirectRoutes)
 
-    const exactHostEntries: [string, CompiledHostEffect][] = [
-      [String.toLowerCase(policy.githubWebHost), githubWebHandler],
-      [String.toLowerCase(policy.githubApiHost), githubApiHandler],
-      [String.toLowerCase(policy.githubUploadsHost), githubUploadsHandler],
-      [String.toLowerCase(policy.tursoApiHost), tursoApiHandler],
-      ...Array.map(policy.cloudflareApiHosts, (host): [string, CompiledHostEffect] => [
-        String.toLowerCase(host),
-        cloudflareHandler,
-      ]),
-      ...Array.map(policy.context7Hosts, (host): [string, CompiledHostEffect] => [
-        String.toLowerCase(host),
-        context7Handler,
-      ]),
-      ...Array.map(policy.monidHosts, (host): [string, CompiledHostEffect] => [String.toLowerCase(host), monidHandler]),
-      ...Array.map(policy.projektorHosts, (host): [string, CompiledHostEffect] => [
-        String.toLowerCase(host),
-        projektorHandler,
-      ]),
-    ]
-    const exactHostMap = Record.fromEntries(exactHostEntries)
-
-    const wildcardHostEntries: [string, CompiledHostEffect][] = [
-      [policy.tursoDataPlaneHostPattern, tursoDataPlaneHandler],
-    ]
+    const exactHostHandlers: Record<string, CompiledHostEffect> = {
+      'api.cloudflare.com': cloudflareHandler,
+      'api.github.com': githubApiHandler,
+      'api.monid.ai': monidHandler,
+      'api.turso.tech': tursoApiHandler,
+      'context7.com': context7Handler,
+      'github.com': githubWebHandler,
+      'mcp.context7.com': context7Handler,
+      'projektor-api.totto2727.dev': projektorHandler,
+      'uploads.github.com': githubUploadsHandler,
+    }
 
     const resolveHostHandler = (hostname: string): Option.Option<CompiledHostEffect> => {
       const normalized = String.toLowerCase(hostname)
-      const exact = Record.get(exactHostMap, normalized)
+      const exact = Record.get(exactHostHandlers, normalized)
       if (Option.isSome(exact)) {
         return exact
       }
-      return Option.map(
-        Array.findFirst(wildcardHostEntries, ([pattern]) => matchesHostPattern(normalized, pattern)),
-        ([, handler]) => handler,
-      )
+      if (String.endsWith(tursoDataPlaneSuffix)(normalized) && normalized.length > tursoDataPlaneSuffix.length) {
+        return Option.some(tursoDataPlaneHandler)
+      }
+      return Option.none()
     }
 
     return {
