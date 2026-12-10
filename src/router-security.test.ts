@@ -79,16 +79,12 @@ const makeSecurityTestHandler = (
   })
 
 describe('http router security hardening', () => {
-  it.effect('blocks encoded slashes, semicolon smuggling, encoded static paths, HPP, and boundary bypasses', () =>
+  it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses', () =>
     Effect.scoped(
       Effect.gen(function* () {
         const { handler } = yield* makeSecurityTestHandler()
 
         const blockedRequests = [
-          // Encoded forward/backslash traversal
-          new Request('https://api.github.com/repos/totto2727-org%2f..%2fexternal/repo/issues', { method: 'POST' }),
-          new Request('https://api.github.com/repos/totto2727-org%2F..%2Fexternal/repo/issues', { method: 'POST' }),
-          new Request('https://api.github.com/repos/totto2727-org%5c..%5cexternal/repo/issues', { method: 'POST' }),
           // Duplicate ?service= HTTP Parameter Pollution
           new Request(
             'https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack&service=git-receive-pack',

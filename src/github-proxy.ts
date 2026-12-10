@@ -10,7 +10,7 @@ import { GitHubAppTokenProvider } from './github-app.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { classifyGraphQLPayload, extractGraphQLTargetHint } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
-import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods, SafePathSegment } from './proxy.ts'
+import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
@@ -47,22 +47,15 @@ const NodeOwnerPayload = Schema.Struct({
 const decodeNodeOwnerResponse = HttpClientResponse.schemaBodyJson(NodeOwnerPayload)
 
 const OwnerPathParams = Schema.Struct({
-  owner: SafePathSegment,
-})
-
-const RepoWritePathParams = Schema.Struct({
-  owner: SafePathSegment,
-  repo: SafePathSegment,
+  owner: Schema.NonEmptyString,
 })
 
 const GitInfoRefsParams = Schema.Struct({
-  owner: SafePathSegment,
-  repo: SafePathSegment,
+  owner: Schema.NonEmptyString,
   service: Schema.optional(Schema.String),
 })
 
 const decodeOwnerPathParams = HttpRouter.schemaPathParams(OwnerPathParams)
-const decodeRepoWritePathParams = HttpRouter.schemaPathParams(RepoWritePathParams)
 const decodeGitInfoRefsParams = HttpRouter.schemaParams(GitInfoRefsParams)
 
 const basicAuthHeader = (token: Redacted.Redacted): string =>
@@ -229,18 +222,11 @@ export const githubDotComRoutes = [
     'POST',
     '/:owner/:repo/git-receive-pack',
     Effect.gen(function* () {
-      const { owner } = yield* decodeRepoWritePathParams
+      const { owner } = yield* decodeOwnerPathParams
       return yield* forwardGitReceivePack(owner)
     }),
   ),
-  HttpRouter.route(
-    'POST',
-    '/:owner/:repo/git-upload-pack',
-    Effect.gen(function* () {
-      yield* decodeRepoWritePathParams
-      return yield* forwardGitRead
-    }),
-  ),
+  HttpRouter.route('POST', '/:owner/:repo/git-upload-pack', forwardGitRead),
   HttpRouter.route('GET', '/*', forwardGitRead),
 ]
 
@@ -249,7 +235,7 @@ export const githubUploadsRoutes = [
     restWriteMethods,
     '/repos/:owner/:repo/*',
     Effect.gen(function* () {
-      const { owner } = yield* decodeRepoWritePathParams
+      const { owner } = yield* decodeOwnerPathParams
       return yield* forwardRestWriteForOwner(owner)
     }),
   ),

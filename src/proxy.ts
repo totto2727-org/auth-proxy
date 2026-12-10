@@ -1,5 +1,5 @@
-import { Array, Data, Effect, Match, Option, Predicate, Schema, String } from 'effect'
-import type { Config } from 'effect'
+import { Array, Data, Effect, Match, Option } from 'effect'
+import type { Config, Schema } from 'effect'
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpMethod, HttpServerError } from 'effect/http'
 
@@ -39,42 +39,17 @@ export type ProxyRouteError =
   | Schema.SchemaError
   | HttpServerError.HttpServerError
 
-// Reject decoded path parameters containing path separators or dot-segment traversal.
-export const SafePathSegment = Schema.NonEmptyString.pipe(
-  Schema.check(
-    Schema.makeFilter(
-      (segment) =>
-        !String.includes('/')(segment) && !String.includes('\\')(segment) && segment !== '.' && segment !== '..',
-    ),
-  ),
-)
-
 export const errorResponse = (status: number, message: string): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(message, {
     headers: { 'cache-control': 'no-store' },
     status,
   })
 
-export const resolveTargetUrl = (request: HttpServerRequest.HttpServerRequest): Option.Option<URL> => {
-  const candidates = [request.originalUrl, request.url]
-  const absolute = Array.findFirst(
-    candidates,
-    (candidate) => String.startsWith('http://')(candidate) || String.startsWith('https://')(candidate),
+export const resolveTargetUrl = (request: HttpServerRequest.HttpServerRequest): Option.Option<URL> =>
+  Option.fromNullishOr(URL.parse(request.originalUrl)).pipe(
+    Option.orElse(() => Option.fromNullishOr(URL.parse(request.url))),
+    Option.orElse(() => HttpServerRequest.toURL(request)),
   )
-  try {
-    if (Option.isSome(absolute)) {
-      return Option.some(new URL(absolute.value))
-    }
-    const host = request.headers['x-forwarded-host'] ?? request.headers['host']
-    if (Predicate.isNullish(host) || String.isEmpty(String.trim(host))) {
-      return Option.none()
-    }
-    const proto = request.headers['x-forwarded-proto'] ?? 'https'
-    return Option.some(new URL(request.url, `${proto}://${host}`))
-  } catch {
-    return Option.none()
-  }
-}
 
 export const routesForMethods = <E, R>(
   methods: HttpMethod.HttpMethod[],

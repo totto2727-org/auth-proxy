@@ -7,7 +7,7 @@ import type { HttpClient } from 'effect/http'
 import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
 import type { GitHubAppTokenProvider } from './github-app.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
-import { httpStatusBadRequest, httpStatusForbidden, httpStatusOk } from './http-status.ts'
+import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicy } from './policy.ts'
 import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
 import type { ProxyRouteError } from './proxy.ts'
@@ -57,11 +57,6 @@ const matchesHostPattern = (hostname: string, pattern: string): boolean => {
     return String.endsWith(suffix)(normalizedHost) && normalizedHost.length > suffix.length
   }
   return normalizedHost === normalizedPattern
-}
-
-const hasEncodedSlash = (rawPathname: string): boolean => {
-  const lower = String.toLowerCase(rawPathname)
-  return String.includes('%2f')(lower) || String.includes('%5c')(lower)
 }
 
 const workerDirectRoutes = [
@@ -134,9 +129,6 @@ export const ProxyRouterLive: Layer.Layer<ProxyRouter, never, AuthProxyPolicy> =
 
     return {
       dispatch: (targetUrl) => {
-        if (hasEncodedSlash(targetUrl.pathname)) {
-          return Effect.succeed(errorResponse(httpStatusForbidden, 'Encoded path separators are not allowed'))
-        }
         const matchedHostHandler = resolveHostHandler(targetUrl.hostname)
         if (Option.isSome(matchedHostHandler)) {
           return catchProxyRouteErrors(
