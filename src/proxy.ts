@@ -24,10 +24,6 @@ export type DomainProxyError = Data.TaggedEnum<{
     message: string
     cause: unknown
   }
-  TursoAuthFailure: {
-    message: string
-    cause: unknown
-  }
 }>
 
 export const makeDomainProxyError = Data.taggedEnum<DomainProxyError>()
@@ -117,7 +113,6 @@ export const catchProxyRouteErrors = <R>(
       ProxyForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
       SchemaError: () =>
         Effect.succeed(errorResponse(httpStatusForbidden, 'Request parameters rejected by proxy policy')),
-      TursoAuthFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Turso authentication failed')),
       UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
     }),
   )

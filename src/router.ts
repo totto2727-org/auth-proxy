@@ -5,18 +5,18 @@ import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from 'ef
 import type { HttpClient } from 'effect/http'
 
 import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
+import { fatedbRoutes } from './fatedb-proxy.ts'
+import type { FateDbService } from './fatedb-proxy.ts'
+import type { GatewayAuth } from './gateway-auth.ts'
 import type { GitHubAppTokenProvider } from './github-app.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
 import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
 import type { AuthProxyPolicy } from './policy.ts'
 import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
 import type { ProxyRouteError } from './proxy.ts'
-import { tursoDataPlaneRoutes, tursoPlatformRoutes } from './turso-proxy.ts'
-import type { TursoDbTokenProvider } from './turso-token.ts'
 import type { UpstreamTransport } from './upstream.ts'
 
 const maxRouteParamLength = 512
-const tursoDataPlaneSuffix = '.turso.io'
 
 export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
   ...FindMyWay.strictConfig,
@@ -25,8 +25,9 @@ export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
 
 export type ProxyRouteServices =
   | AuthProxyPolicy
+  | FateDbService
+  | GatewayAuth
   | GitHubAppTokenProvider
-  | TursoDbTokenProvider
   | HttpClient.HttpClient
   | Signature.Signature
   | UpstreamTransport
@@ -70,8 +71,7 @@ export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
     const githubWebHandler = yield* compileRoutes(githubDotComRoutes)
     const githubApiHandler = yield* compileRoutes(githubApiRoutes)
     const githubUploadsHandler = yield* compileRoutes(githubUploadsRoutes)
-    const tursoApiHandler = yield* compileRoutes(tursoPlatformRoutes)
-    const tursoDataPlaneHandler = yield* compileRoutes(tursoDataPlaneRoutes)
+    const fatedbHandler = yield* compileRoutes(fatedbRoutes)
     const cloudflareHandler = yield* compileRoutes(cloudflareBrowserRoutes)
     const context7Handler = yield* compileRoutes(context7Routes)
     const monidHandler = yield* compileRoutes(monidRoutes)
@@ -82,29 +82,17 @@ export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
       'api.cloudflare.com': cloudflareHandler,
       'api.github.com': githubApiHandler,
       'api.monid.ai': monidHandler,
-      'api.turso.tech': tursoApiHandler,
       'context7.com': context7Handler,
+      'fatedb-api.totto2727.dev': fatedbHandler,
       'github.com': githubWebHandler,
       'mcp.context7.com': context7Handler,
       'projektor-api.totto2727.dev': projektorHandler,
       'uploads.github.com': githubUploadsHandler,
     }
 
-    const resolveHostHandler = (hostname: string): Option.Option<CompiledHostEffect> => {
-      const normalized = String.toLowerCase(hostname)
-      const exact = Record.get(exactHostHandlers, normalized)
-      if (Option.isSome(exact)) {
-        return exact
-      }
-      if (String.endsWith(tursoDataPlaneSuffix)(normalized) && normalized.length > tursoDataPlaneSuffix.length) {
-        return Option.some(tursoDataPlaneHandler)
-      }
-      return Option.none()
-    }
-
     return {
       dispatch: (targetUrl) => {
-        const matchedHostHandler = resolveHostHandler(targetUrl.hostname)
+        const matchedHostHandler = Record.get(exactHostHandlers, String.toLowerCase(targetUrl.hostname))
         if (Option.isSome(matchedHostHandler)) {
           return catchProxyRouteErrors(
             matchedHostHandler.value,

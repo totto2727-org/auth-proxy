@@ -1,15 +1,16 @@
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Layer, Redacted, Ref } from 'effect'
+import { Effect, Layer, Ref } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
+import { FateDbService } from './fatedb-proxy.ts'
+import { GatewayAuthDeny } from './gateway-auth.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicy, AuthProxyPolicyLive, defaultAuthProxyPolicy } from './policy.ts'
 import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { TursoDbTokenProvider } from './turso-token.ts'
 import { UpstreamTransport } from './upstream.ts'
 
 const longRepoNameLength = 100
@@ -20,7 +21,6 @@ const testEnv: Record<string, unknown> = {
   GH_READ_ALL_TOKEN: 'ghp_read_all_token',
   MONID_API_KEY: 'monid-token',
   PROJEKTOR_API_TOKEN: 'projektor-token',
-  TURSO_API_TOKEN: 'turso-api-token',
 }
 
 type WebRequestHandler = (request: Request) => Promise<Response>
@@ -43,14 +43,9 @@ const noopHttpClient = HttpClient.make((request) =>
 
 const makeSecurityTestHandler = (
   policyLayer?: Layer.Layer<AuthProxyPolicy>,
-): Effect.Effect<
-  { authorizations: Ref.Ref<(string | undefined)[]>; handler: WebRequestHandler; tursoTargets: Ref.Ref<string[]> },
-  never,
-  Scope.Scope
-> =>
+): Effect.Effect<{ authorizations: Ref.Ref<(string | undefined)[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
   Effect.gen(function* () {
     const authorizations = yield* Ref.make<(string | undefined)[]>([])
-    const tursoTargets = yield* Ref.make<string[]>([])
     const transportLayer = Layer.succeed(UpstreamTransport, {
       forward: ({ headers }) =>
         Effect.gen(function* () {
@@ -58,17 +53,16 @@ const makeSecurityTestHandler = (
           return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
         }),
     })
-    const tursoProviderLayer = Layer.succeed(TursoDbTokenProvider, {
-      getDatabaseToken: (org, dbName) =>
-        Ref.update(tursoTargets, (items) => [...items, `${org}/${dbName}`]).pipe(
-          Effect.as(Redacted.make('turso_short_lived_jwt')),
-        ),
+    const fateDbLayer = Layer.succeed(FateDbService, {
+      forward: () => Effect.succeed(HttpServerResponse.text('fatedb-ok', { status: httpStatusOk })),
     })
     const testLayer = ProxyRouterLive.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
       Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides recording Turso DB token provider.
-      Layer.provideMerge(tursoProviderLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides mock FateDbService.
+      Layer.provideMerge(fateDbLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides deny-by-default GatewayAuth.
+      Layer.provideMerge(GatewayAuthDeny),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides noop HttpClient.
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, noopHttpClient)),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
@@ -86,7 +80,7 @@ const makeSecurityTestHandler = (
     )
     const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
     yield* Effect.addFinalizer(() => runPromise(dispose))
-    return { authorizations, handler, tursoTargets }
+    return { authorizations, handler }
   })
 
 describe('http router security hardening', () => {
@@ -104,14 +98,12 @@ describe('http router security hardening', () => {
           new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
             method: 'GET',
           }),
-          new Request('https://app-totto2727-ai.turso.io/v2/pipeline;evil', { method: 'POST' }),
           // Encoded static path segment (FindMyWay.strictConfig disables decodeStaticPath)
           new Request('https://api.github.com/%72epos/totto2727-org/auth-proxy/issues', { method: 'POST' }),
-          // Strict segment boundaries (previously vulnerable to includes/startsWith)
+          // Strict segment boundaries (previously vulnerable to includes)
           new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
             method: 'GET',
           }),
-          new Request('https://app-totto2727-ai.turso.io/v2/pipeline-other', { method: 'POST' }),
         ]
 
         const statuses = yield* Effect.forEach(blockedRequests, (request) =>
@@ -156,15 +148,14 @@ describe('http router security hardening', () => {
 })
 
 describe('auth proxy policy layer override', () => {
-  it.effect('allows overriding GitHub owner and Turso organization rules via AuthProxyPolicy layer', () =>
+  it.effect('allows overriding GitHub owner rules via AuthProxyPolicy layer', () =>
     Effect.scoped(
       Effect.gen(function* () {
         const customPolicyLayer = Layer.succeed(AuthProxyPolicy, {
           ...defaultAuthProxyPolicy,
           githubAllowedOwners: ['custom-owner'],
-          tursoOrganizations: ['custom-org-sub'],
         })
-        const { authorizations, handler, tursoTargets } = yield* makeSecurityTestHandler(customPolicyLayer)
+        const { authorizations, handler } = yield* makeSecurityTestHandler(customPolicyLayer)
 
         const blockedDefaultOwner = yield* invokeWebHandler(
           handler,
@@ -180,20 +171,13 @@ describe('auth proxy policy layer override', () => {
             method: 'POST',
           }),
         )
-        const customTursoOrg = yield* invokeWebHandler(
-          handler,
-          new Request('https://my-db-custom-org-sub.turso.io/v2/pipeline', { method: 'POST' }),
-        )
         const forwardedAuths = yield* Ref.get(authorizations)
-        const capturedTursoTargets = yield* Ref.get(tursoTargets)
 
-        expect([blockedDefaultOwner.status, allowedCustomOwner.status, customTursoOrg.status]).toStrictEqual([
+        expect([blockedDefaultOwner.status, allowedCustomOwner.status]).toStrictEqual([
           httpStatusForbidden,
           httpStatusOk,
-          httpStatusOk,
         ])
-        expect(forwardedAuths).toStrictEqual(['Bearer ghs_app_installation_token', 'Bearer turso_short_lived_jwt'])
-        expect(capturedTursoTargets).toStrictEqual(['custom-org-sub/my-db'])
+        expect(forwardedAuths).toStrictEqual(['Bearer ghs_app_installation_token'])
       }),
     ),
   )

@@ -5,11 +5,13 @@ import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
+import { makeFateDbServiceLayerFromEnv } from './fatedb-proxy.ts'
+import type { FateDbService } from './fatedb-proxy.ts'
+import { GatewayAuth, GatewayAuthDeny, makeGatewayAuthFromContext } from './gateway-auth.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
 import type { AuthProxyPolicy } from './policy.ts'
 import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { TursoDbTokenProviderLive } from './turso-token.ts'
 import { makeGatewayNextUpstreamTransport, UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
 
 export interface AuthProxyRuntime {
@@ -19,6 +21,7 @@ export interface AuthProxyRuntime {
 }
 
 export interface AuthProxyRuntimeLayers {
+  fateDbLayer?: Layer.Layer<FateDbService> | undefined
   httpClientLayer?: Layer.Layer<HttpClient.HttpClient> | undefined
   policyLayer?: Layer.Layer<AuthProxyPolicy> | undefined
 }
@@ -28,10 +31,12 @@ export const createAuthProxyRuntime = (env: object, layers?: AuthProxyRuntimeLay
   const appLayer = ProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
     Layer.provideMerge(GitHubAppTokenProviderLive),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides TursoDbTokenProviderLive.
-    Layer.provideMerge(TursoDbTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
     Layer.provideMerge(UpstreamTransportFromHttpClient),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbService from Service Binding.
+    Layer.provideMerge(layers?.fateDbLayer ?? makeFateDbServiceLayerFromEnv(env)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
+    Layer.provideMerge(GatewayAuthDeny),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.
     Layer.provideMerge(Signature.layerWebCrypto),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto SecureRandom.
@@ -54,11 +59,11 @@ export const createAuthProxyRuntime = (env: object, layers?: AuthProxyRuntimeLay
       const response = await webHandler.handler(request)
       return response
     },
-    handleGateway: async (request, _context, next) => {
-      const response = await webHandler.handler(
-        request,
-        Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)),
+    handleGateway: async (request, context, next) => {
+      const requestContext = Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)).pipe(
+        Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
       )
+      const response = await webHandler.handler(request, requestContext)
       return response
     },
   }

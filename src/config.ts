@@ -8,7 +8,6 @@ export const secretNames = [
   'CONTEXT7_API_KEY',
   'MONID_API_KEY',
   'PROJEKTOR_API_TOKEN',
-  'TURSO_API_TOKEN',
 ] as const
 
 export type SecretName = (typeof secretNames)[number]
