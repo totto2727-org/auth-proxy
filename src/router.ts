@@ -6,7 +6,7 @@ import type { HttpClient } from 'effect/http'
 
 import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
 import { fatedbRoutes } from './fatedb-proxy.ts'
-import type { FateDbService } from './fatedb-proxy.ts'
+import type { FateDbBinding } from './fatedb-proxy.ts'
 import type { GatewayAuth } from './gateway-auth.ts'
 import type { GitHubAppTokenProvider } from './github-app.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
@@ -25,7 +25,7 @@ export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
 
 export type ProxyRouteServices =
   | AuthProxyPolicy
-  | FateDbService
+  | FateDbBinding
   | GatewayAuth
   | GitHubAppTokenProvider
   | HttpClient.HttpClient

@@ -7,7 +7,7 @@ import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { FateDbService } from './fatedb-proxy.ts'
+import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
 import { GatewayAuthDeny } from './gateway-auth.ts'
 import type { GatewayAuth } from './gateway-auth.ts'
 import { createAuthProxyRuntime } from './gateway-middleware.ts'
@@ -164,13 +164,11 @@ const makeTestHandler = (
           return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
         }),
     })
-    const fateDbLayer = Layer.succeed(FateDbService, {
-      forward: () => Effect.succeed(HttpServerResponse.text('fatedb-ok', { status: httpStatusOk })),
-    })
+    const fateDbLayer = makeFateDbBindingLayer(undefined)
     const testLayer = ProxyRouterLive.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
       Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides mock FateDbService.
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides FateDbBinding layer.
       Layer.provideMerge(fateDbLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuth layer.
       Layer.provideMerge(gatewayAuthLayer),

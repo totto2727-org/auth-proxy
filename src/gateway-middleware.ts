@@ -5,8 +5,8 @@ import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { makeFateDbServiceLayer } from './fatedb-proxy.ts'
-import type { FateDbBinding, FateDbService } from './fatedb-proxy.ts'
+import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
+import type { FateDbBinding, FateDbFetcher } from './fatedb-proxy.ts'
 import { GatewayAuth, GatewayAuthDeny, makeGatewayAuthFromContext } from './gateway-auth.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
@@ -21,11 +21,11 @@ export interface AuthProxyRuntime {
 }
 
 export type AuthProxyRuntimeEnv = Partial<Omit<Cloudflare.Env, 'FATEDB'>> & {
-  FATEDB?: FateDbBinding | undefined
+  FATEDB?: FateDbFetcher | undefined
 }
 
 export interface AuthProxyRuntimeLayers {
-  fateDbLayer?: Layer.Layer<FateDbService> | undefined
+  fateDbLayer?: Layer.Layer<FateDbBinding> | undefined
   httpClientLayer?: Layer.Layer<HttpClient.HttpClient> | undefined
   policyLayer?: Layer.Layer<AuthProxyPolicy> | undefined
 }
@@ -37,8 +37,8 @@ export const createAuthProxyRuntime = (env: AuthProxyRuntimeEnv, layers?: AuthPr
     Layer.provideMerge(GitHubAppTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
     Layer.provideMerge(UpstreamTransportFromHttpClient),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbService from Service Binding.
-    Layer.provideMerge(layers?.fateDbLayer ?? makeFateDbServiceLayer(env.FATEDB)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbBinding from Worker env.
+    Layer.provideMerge(layers?.fateDbLayer ?? makeFateDbBindingLayer(env.FATEDB)),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.
