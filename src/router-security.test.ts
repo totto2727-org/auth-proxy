@@ -5,6 +5,7 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
+import type { WorkerConfigEnv } from './config.ts'
 import { FateDbService } from './fatedb-proxy.ts'
 import { GatewayAuthDeny } from './gateway-auth.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
@@ -15,7 +16,7 @@ import { UpstreamTransport } from './upstream.ts'
 
 const longRepoNameLength = 100
 
-const testEnv: Record<string, unknown> = {
+const testEnv: WorkerConfigEnv = {
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
   GH_READ_ALL_TOKEN: 'ghp_read_all_token',
