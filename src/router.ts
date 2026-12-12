@@ -1,77 +1,125 @@
-import { Array, Effect, Option, Predicate, String } from 'effect'
-import { HttpServerRequest, HttpServerResponse } from 'effect/http'
+import { Context, Effect, Layer, Option, Record, String } from 'effect'
+import type { Scope } from 'effect'
+import type { Signature } from 'effect/crypto'
+import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { makeDefaultApiTokenProxies } from './api-token-proxy.ts'
+import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
+import { fatedbRoutes } from './fatedb-proxy.ts'
+import type { FateDbBinding } from './fatedb-proxy.ts'
+import type { GatewayAuth } from './gateway-auth.ts'
 import type { GitHubAppTokenProvider } from './github-app.ts'
-import { makeGitHubProxy } from './github-proxy.ts'
-import { httpStatusBadRequest, httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { executeProxy } from './proxy.ts'
-import type { ProxyHandler } from './proxy.ts'
-import { makeTursoProxy } from './turso-proxy.ts'
-import type { TursoDbTokenProvider } from './turso-token.ts'
+import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
+import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
+import type { AuthProxyPolicy } from './policy.ts'
+import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
+import type { ProxyRouteError } from './proxy.ts'
 import type { UpstreamTransport } from './upstream.ts'
 
-export type ProxyServices = GitHubAppTokenProvider | TursoDbTokenProvider | HttpClient.HttpClient
+const maxRouteParamLength = 512
 
-const defaultProxies: ProxyHandler<ProxyServices>[] = [
-  makeGitHubProxy(),
-  makeTursoProxy(),
-  ...makeDefaultApiTokenProxies(),
-]
-
-export const resolveTargetUrl = (request: HttpServerRequest.HttpServerRequest): Option.Option<URL> => {
-  const candidates = [request.originalUrl, request.url]
-  const absolute = Array.findFirst(
-    candidates,
-    (candidate) => String.startsWith('http://')(candidate) || String.startsWith('https://')(candidate),
-  )
-  try {
-    if (Option.isSome(absolute)) {
-      return Option.some(new URL(absolute.value))
-    }
-    const host = request.headers['x-forwarded-host'] ?? request.headers['host']
-    if (Predicate.isNullish(host) || String.isEmpty(String.trim(host))) {
-      return Option.none()
-    }
-    const proto = request.headers['x-forwarded-proto'] ?? 'https'
-    return Option.some(new URL(request.url, `${proto}://${host}`))
-  } catch {
-    return Option.none()
-  }
+export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
+  ...FindMyWay.strictConfig,
+  maxParamLength: maxRouteParamLength,
 }
 
-export const makeDispatchProxyRequest = (
-  proxies: ProxyHandler<ProxyServices>[] = defaultProxies,
-): Effect.Effect<
+export type ProxyRouteServices =
+  | AuthProxyPolicy
+  | FateDbBinding
+  | GatewayAuth
+  | GitHubAppTokenProvider
+  | HttpClient.HttpClient
+  | Signature.Signature
+  | UpstreamTransport
+
+type CompiledHostEffect = Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  ProxyRouteError,
+  Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouteServices
+>
+
+export interface ProxyRouterShape {
+  dispatch: (
+    targetUrl: URL,
+  ) => Effect.Effect<
+    HttpServerResponse.HttpServerResponse,
+    never,
+    Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouteServices
+  >
+}
+
+export class ProxyRouter extends Context.Service<ProxyRouter, ProxyRouterShape>()('auth-proxy/ProxyRouter') {}
+
+const workerDirectRoutes = [
+  HttpRouter.route(
+    'GET',
+    '/_health',
+    HttpServerResponse.text('ok', {
+      headers: { 'cache-control': 'no-store' },
+      status: httpStatusOk,
+    }),
+  ),
+]
+
+const compileRoutes = (
+  routes: HttpRouter.Route<ProxyRouteError, ProxyRouteServices>[],
+): Effect.Effect<CompiledHostEffect, never, Scope.Scope> => HttpRouter.toHttpEffect(HttpRouter.addAll(routes))
+
+export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
+  ProxyRouter,
+  Effect.gen(function* () {
+    const githubWebHandler = yield* compileRoutes(githubDotComRoutes)
+    const githubApiHandler = yield* compileRoutes(githubApiRoutes)
+    const githubUploadsHandler = yield* compileRoutes(githubUploadsRoutes)
+    const fatedbHandler = yield* compileRoutes(fatedbRoutes)
+    const cloudflareHandler = yield* compileRoutes(cloudflareBrowserRoutes)
+    const context7Handler = yield* compileRoutes(context7Routes)
+    const monidHandler = yield* compileRoutes(monidRoutes)
+    const projektorHandler = yield* compileRoutes(projektorRoutes)
+    const workerDirectHandler = yield* compileRoutes(workerDirectRoutes)
+
+    const exactHostHandlers: Record<string, CompiledHostEffect> = {
+      'api.cloudflare.com': cloudflareHandler,
+      'api.github.com': githubApiHandler,
+      'api.monid.ai': monidHandler,
+      'context7.com': context7Handler,
+      'fatedb-api.totto2727.dev': fatedbHandler,
+      'github.com': githubWebHandler,
+      'mcp.context7.com': context7Handler,
+      'projektor-api.totto2727.dev': projektorHandler,
+      'uploads.github.com': githubUploadsHandler,
+    }
+
+    return {
+      dispatch: (targetUrl) => {
+        const matchedHostHandler = Record.get(exactHostHandlers, String.toLowerCase(targetUrl.hostname))
+        if (Option.isSome(matchedHostHandler)) {
+          return catchProxyRouteErrors(
+            matchedHostHandler.value,
+            (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
+            targetUrl,
+          )
+        }
+        return catchProxyRouteErrors(
+          workerDirectHandler,
+          (_request, url) => `No proxy policy matched host ${url.hostname}`,
+          targetUrl,
+        )
+      },
+    }
+  }),
+)
+
+export const dispatchProxyRequest: Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   never,
-  HttpServerRequest.HttpServerRequest | ProxyServices | UpstreamTransport
-> =>
-  Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest
-    const targetUrl = resolveTargetUrl(request)
-    if (Option.isNone(targetUrl)) {
-      return HttpServerResponse.text('Invalid target URL', {
-        headers: { 'cache-control': 'no-store' },
-        status: httpStatusBadRequest,
-      })
-    }
-    if (request.method === 'GET' && targetUrl.value.pathname === '/_health') {
-      return HttpServerResponse.text('ok', {
-        headers: { 'cache-control': 'no-store' },
-        status: httpStatusOk,
-      })
-    }
-    const context = { request, targetUrl: targetUrl.value }
-    const matched = Array.findFirst(proxies, (proxy) => proxy.matches(context))
-    if (Option.isNone(matched)) {
-      return HttpServerResponse.text(`No proxy policy matched host ${targetUrl.value.hostname}`, {
-        headers: { 'cache-control': 'no-store' },
-        status: httpStatusForbidden,
-      })
-    }
-    return yield* executeProxy(matched.value, context)
-  })
-
-export const dispatchProxyRequest = makeDispatchProxyRequest()
+  Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouter | ProxyRouteServices
+> = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest
+  const targetUrl = resolveTargetUrl(request)
+  if (Option.isNone(targetUrl)) {
+    return errorResponse(httpStatusBadRequest, 'Invalid target URL')
+  }
+  const router = yield* ProxyRouter
+  return yield* router.dispatch(targetUrl.value)
+})
