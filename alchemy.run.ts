@@ -1,14 +1,12 @@
 import * as Cloudflare from '@alchemy.run/cloudflare'
 import { ALCHEMY_DEV, localState, Stack } from 'alchemy'
-import { Config, Effect, Layer, Redacted } from 'effect'
+import { Config, Effect, Layer } from 'effect'
+import type { Redacted } from 'effect'
 
 import type { SecretName } from './src/config.ts'
 
-const emptySecret = Redacted.make('')
-
 // Alchemy binds Redacted<string> values in Worker env as Cloudflare Worker secret_text bindings.
-const bindWorkerSecret = (name: SecretName): Config.Config<Redacted.Redacted> =>
-  Config.Redacted(name).pipe(Config.withDefault(emptySecret))
+const bindWorkerSecret = (name: SecretName): Config.Config<Redacted.Redacted> => Config.Redacted(name)
 
 // Development stays local; production CI persists state in Alchemy's encrypted Cloudflare state store.
 export const DeploymentState = Layer.unwrap(
@@ -19,7 +17,7 @@ export const DeploymentState = Layer.unwrap(
 )
 
 const createAuthProxyWorker = Effect.gen(function* () {
-  const ghAppId = yield* Config.String('GH_APP_ID').pipe(Config.withDefault(''))
+  const ghAppId = yield* Config.String('GH_APP_ID')
   const cloudflareBrowserRunToken = yield* bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN')
   const context7ApiKey = yield* bindWorkerSecret('CONTEXT7_API_KEY')
   const ghAppPrivateKey = yield* bindWorkerSecret('GH_APP_PRIVATE_KEY')
