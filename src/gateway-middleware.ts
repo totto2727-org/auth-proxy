@@ -5,8 +5,8 @@ import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { makeFateDbServiceLayerFromEnv } from './fatedb-proxy.ts'
-import type { FateDbService } from './fatedb-proxy.ts'
+import { makeFateDbServiceLayer } from './fatedb-proxy.ts'
+import type { FateDbBinding, FateDbService } from './fatedb-proxy.ts'
 import { GatewayAuth, GatewayAuthDeny, makeGatewayAuthFromContext } from './gateway-auth.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
@@ -20,6 +20,10 @@ export interface AuthProxyRuntime {
   dispose: () => Promise<void>
 }
 
+export type AuthProxyRuntimeEnv = Partial<Omit<Cloudflare.Env, 'FATEDB'>> & {
+  FATEDB?: FateDbBinding | undefined
+}
+
 export interface AuthProxyRuntimeLayers {
   fateDbLayer?: Layer.Layer<FateDbService> | undefined
   httpClientLayer?: Layer.Layer<HttpClient.HttpClient> | undefined
@@ -27,14 +31,14 @@ export interface AuthProxyRuntimeLayers {
 }
 
 // Single top-level composition root: explicitly wires every application layer in one pipeline.
-export const createAuthProxyRuntime = (env: object, layers?: AuthProxyRuntimeLayers): AuthProxyRuntime => {
+export const createAuthProxyRuntime = (env: AuthProxyRuntimeEnv, layers?: AuthProxyRuntimeLayers): AuthProxyRuntime => {
   const appLayer = ProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
     Layer.provideMerge(GitHubAppTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
     Layer.provideMerge(UpstreamTransportFromHttpClient),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbService from Service Binding.
-    Layer.provideMerge(layers?.fateDbLayer ?? makeFateDbServiceLayerFromEnv(env)),
+    Layer.provideMerge(layers?.fateDbLayer ?? makeFateDbServiceLayer(env.FATEDB)),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.

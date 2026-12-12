@@ -11,7 +11,7 @@ import { FateDbService } from './fatedb-proxy.ts'
 import { GatewayAuthDeny } from './gateway-auth.ts'
 import type { GatewayAuth } from './gateway-auth.ts'
 import { createAuthProxyRuntime } from './gateway-middleware.ts'
-import type { AuthProxyRuntime } from './gateway-middleware.ts'
+import type { AuthProxyRuntime, AuthProxyRuntimeEnv } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
@@ -26,7 +26,7 @@ const testSourcePort = 50_000
 const zeroCalls = 0
 const singleCall = 1
 
-const testEnv: Record<string, unknown> = {
+const testEnv: AuthProxyRuntimeEnv = {
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
   GH_READ_ALL_TOKEN: 'ghp_read_all_token',
