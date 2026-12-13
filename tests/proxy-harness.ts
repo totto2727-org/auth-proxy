@@ -4,24 +4,28 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
-import { configProviderLayerFromWorkerEnv } from '#src/config.ts'
-import { makeFateDbBindingLayer } from '#src/fatedb-proxy.ts'
-import { GatewayAuthDeny } from '#src/gateway-auth.ts'
-import type { AuthProxyRuntimeEnv } from '#src/gateway-middleware.ts'
+import { configProviderLayerFromApiTokenEnv, configProviderLayerFromGitHubEnv } from '#src/config.ts'
+import type { ApiTokenConfigEnv, GitHubConfigEnv } from '#src/config.ts'
 import { GitHubAppTokenProvider, GitHubAppTokenProviderStatic } from '#src/github-app.ts'
 import { isAllowedGitHubOwner } from '#src/github-owner.ts'
 import { httpStatusOk } from '#src/http-status.ts'
 import { AuthProxyPolicy, AuthProxyPolicyLive } from '#src/policy.ts'
 import { makeDomainProxyError } from '#src/proxy.ts'
-import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from '#src/router.ts'
+import { authProxyRouterConfig } from '#src/router.ts'
 import { UpstreamTransport } from '#src/upstream.ts'
+import { ApiTokenProxyRouterLive, dispatchApiTokenProxyRequest } from '#src/workers/api-token-runtime.ts'
+import { dispatchGitHubProxyRequest, GitHubProxyRouterLive } from '#src/workers/github-runtime.ts'
 
-// Shared test harness for the proxy router tests. It is imported only by `*.test.ts` files.
+// Shared test harness for the split proxy router tests. It is imported only by `*.test.ts` files.
 const emptyBufferLength = 0
-export const testEnv: AuthProxyRuntimeEnv = {
+
+export const githubTestEnv: GitHubConfigEnv = {
+  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
+}
+
+export const apiTokenTestEnv: ApiTokenConfigEnv = {
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
-  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
   MONID_API_KEY: 'monid-token',
   PROJEKTOR_API_TOKEN: 'projektor-token',
 }
@@ -109,39 +113,37 @@ export const makeInstalledOwnersAppTokenLayer = (
     }),
   )
 
-export const makeTestHandler = (
+const makeCapturingTransportLayer = (captured: Ref.Ref<CapturedForward[]>): Layer.Layer<UpstreamTransport> =>
+  Layer.succeed(UpstreamTransport, {
+    forward: ({ bodyOverride, headers, request, targetUrl }) =>
+      Effect.gen(function* () {
+        const bodyBytes =
+          bodyOverride ??
+          new Uint8Array(
+            yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
+          )
+        const entry: CapturedForward = {
+          authorization: headers['authorization'],
+          bodyText: new TextDecoder().decode(bodyBytes),
+          method: request.method,
+          url: targetUrl.toString(),
+        }
+        yield* Ref.update(captured, (items) => [...items, entry])
+        return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
+      }),
+  })
+
+export const makeGitHubTestHandler = (
   appTokenLayer: Layer.Layer<GitHubAppTokenProvider, never, AuthProxyPolicy> = GitHubAppTokenProviderStatic(
     appInstallationToken,
   ),
+  policyLayer: Layer.Layer<AuthProxyPolicy> = AuthProxyPolicyLive,
 ): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
-    const transportLayer = Layer.succeed(UpstreamTransport, {
-      forward: ({ bodyOverride, headers, request, targetUrl }) =>
-        Effect.gen(function* () {
-          const bodyBytes =
-            bodyOverride ??
-            new Uint8Array(
-              yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
-            )
-          const entry: CapturedForward = {
-            authorization: headers['authorization'],
-            bodyText: new TextDecoder().decode(bodyBytes),
-            method: request.method,
-            url: targetUrl.toString(),
-          }
-          yield* Ref.update(captured, (items) => [...items, entry])
-          return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
-        }),
-    })
-    const fateDbLayer = makeFateDbBindingLayer(undefined)
-    const testLayer = ProxyRouterLive.pipe(
+    const testLayer = GitHubProxyRouterLive.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
       Layer.provideMerge(appTokenLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides FateDbBinding layer.
-      Layer.provideMerge(fateDbLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuth layer.
-      Layer.provideMerge(GatewayAuthDeny),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides mock GraphQL HttpClient.
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, mockGraphQLHttpClient)),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
@@ -149,15 +151,35 @@ export const makeTestHandler = (
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto SecureRandom.
       Layer.provideMerge(SecureRandom.layerWebCrypto),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
-      Layer.provideMerge(transportLayer),
+      Layer.provideMerge(makeCapturingTransportLayer(captured)),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides AuthProxyPolicy.
-      Layer.provideMerge(AuthProxyPolicyLive),
+      Layer.provideMerge(policyLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
       Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides test env ConfigProvider.
-      Layer.provideMerge(configProviderLayerFromWorkerEnv(testEnv)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GitHub test env ConfigProvider.
+      Layer.provideMerge(configProviderLayerFromGitHubEnv(githubTestEnv)),
     )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
+    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchGitHubProxyRequest, testLayer)
+    yield* Effect.addFinalizer(() => runPromise(dispose))
+    return { captured, handler }
+  })
+
+export const makeApiTokenTestHandler = (): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
+  never,
+  Scope.Scope
+> =>
+  Effect.gen(function* () {
+    const captured = yield* Ref.make<CapturedForward[]>([])
+    const testLayer = ApiTokenProxyRouterLive.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
+      Layer.provideMerge(makeCapturingTransportLayer(captured)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
+      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides API token test env ConfigProvider.
+      Layer.provideMerge(configProviderLayerFromApiTokenEnv(apiTokenTestEnv)),
+    )
+    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchApiTokenProxyRequest, testLayer)
     yield* Effect.addFinalizer(() => runPromise(dispose))
     return { captured, handler }
   })

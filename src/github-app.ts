@@ -1,6 +1,7 @@
 import {
   Array,
   Clock,
+  Config,
   Context,
   DateTime,
   Effect,
@@ -18,12 +19,13 @@ import { KeyFormat, Signature } from 'effect/crypto'
 import { Base64Url } from 'effect/encoding'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
-import { ghAppIdConfig, secretConfig } from './config.ts'
+import { NonEmptyTrimmedString, secretConfig } from './config.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { AuthProxyPolicy } from './policy.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 
+const ghAppIdConfig: Config.Config<string> = Config.schema(NonEmptyTrimmedString, 'GH_APP_ID')
 const jwtIssuedAtSkewSeconds = 60
 const jwtLifetimeSeconds = 540
 const tokenRefreshMarginMillis = 300_000

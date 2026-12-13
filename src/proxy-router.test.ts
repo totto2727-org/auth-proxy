@@ -2,11 +2,19 @@ import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflar
 import { describe, expect, it } from '@effect/vitest'
 import { Data, Effect, Option, Ref } from 'effect'
 
-import { expectedBasic, invokeWebHandler, makeTestHandler, runPromise, testEnv } from '#tests/proxy-harness.ts'
+import {
+  apiTokenTestEnv,
+  expectedBasic,
+  invokeWebHandler,
+  makeApiTokenTestHandler,
+  makeGitHubTestHandler,
+  runPromise,
+} from '#tests/proxy-harness.ts'
 
-import { createAuthProxyRuntime } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
+import { createApiTokenProxyRuntime } from './workers/api-token-runtime.ts'
+import { createFateDbProxyRuntime } from './workers/fatedb-runtime.ts'
 
 const firstIndex = 0
 const httpsPort = 443
@@ -72,11 +80,11 @@ const unusedGatewayNext: GatewayMiddlewareNext = async () => {
   return response
 }
 
-describe('api token proxies', () => {
-  it.effect('injects Worker Secrets for API services and rejects unmatched Cloudflare/Turso/console hosts', () =>
+describe('auth-proxy-api-token worker', () => {
+  it.effect('injects Worker Secrets for API services and rejects unmatched and other-worker hosts', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { captured, handler } = yield* makeTestHandler()
+        const { captured, handler } = yield* makeApiTokenTestHandler()
         const cases: [string, string, string][] = [
           [
             'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content',
@@ -98,11 +106,15 @@ describe('api token proxies', () => {
             }),
           ).pipe(Effect.map((response) => response.status)),
         )
+        const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy-api-token.internal/_health'))
         const rejectedRequests = [
           new Request('https://api.cloudflare.com/client/v4/zones', { method: 'GET' }),
           new Request('https://api.turso.tech/v1/databases', { method: 'GET' }),
           new Request('https://app-totto2727-ai.turso.io/v2/pipeline', { method: 'POST' }),
           new Request('https://fatedb.totto2727.dev/api/graphs', { method: 'GET' }),
+          new Request('https://fatedb-api.totto2727.dev/api/graphs', { method: 'GET' }),
+          new Request('https://github.com/totto2727-org/auth-proxy', { method: 'GET' }),
+          new Request('https://api.github.com/repos/totto2727-org/auth-proxy', { method: 'GET' }),
         ]
         const rejectedStatuses = yield* Effect.forEach(rejectedRequests, (request) =>
           invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
@@ -110,20 +122,62 @@ describe('api token proxies', () => {
         const forwarded = yield* Ref.get(captured)
 
         expect(statuses).toStrictEqual(cases.map(() => httpStatusOk))
+        expect(health.status).toBe(httpStatusOk)
         expect(forwarded.map((item) => item.authorization)).toStrictEqual(cases.map((entry) => entry[2]))
         expect(rejectedStatuses).toStrictEqual(rejectedRequests.map(() => httpStatusForbidden))
       }),
     ),
   )
+
+  it.effect('streams request and response bodies transparently through GatewayMiddleware next()', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capturedNext: { authorization: string | undefined; bodyText: string } = {
+          authorization: undefined,
+          bodyText: '',
+        }
+        const chunkPayload = 'streaming-projektor-request'
+        const responsePayload = 'streaming-projektor-response'
+
+        const runtime = createApiTokenProxyRuntime(apiTokenTestEnv)
+        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
+
+        const request = new Request('https://projektor-api.totto2727.dev/v1/issues', {
+          body: chunkPayload,
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        })
+
+        const response = yield* invokeGateway({
+          next: async (forwardedRequest) => {
+            capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
+            capturedNext.bodyText = await forwardedRequest.text()
+            return new Response(responsePayload, {
+              headers: { 'content-type': 'application/json' },
+              status: httpStatusOk,
+            })
+          },
+          request,
+          runtime,
+        })
+        const responseText = yield* readResponseText(response)
+
+        expect(response.status).toBe(httpStatusOk)
+        expect(responseText).toBe(responsePayload)
+        expect(capturedNext.authorization).toBe('Bearer projektor-token')
+        expect(capturedNext.bodyText).toBe(chunkPayload)
+      }),
+    ),
+  )
 })
 
-describe('github git and rest proxy', () => {
+describe('auth-proxy-github git proxy', () => {
   it.effect(
     'separates GitHub git-receive-pack (App) and git-upload-pack (public read-only), blocking external push',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { captured, handler } = yield* makeTestHandler()
+          const { captured, handler } = yield* makeGitHubTestHandler()
 
           const allowedRequests = [
             new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-receive-pack'),
@@ -173,11 +227,11 @@ describe('github git and rest proxy', () => {
   )
 })
 
-describe('github rest proxy', () => {
+describe('auth-proxy-github rest proxy', () => {
   it.effect('enforces GitHub REST write isolation and blocks external writes', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { captured, handler } = yield* makeTestHandler()
+        const { captured, handler } = yield* makeGitHubTestHandler()
 
         const externalRead = yield* invokeWebHandler(
           handler,
@@ -252,13 +306,13 @@ describe('github rest proxy', () => {
   )
 })
 
-describe('github graphql routing', () => {
+describe('auth-proxy-github graphql proxy', () => {
   it.effect(
     'routes pure read queries to public read-only token, resolves mutation node owners via HttpClient, and blocks external mutations',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { captured, handler } = yield* makeTestHandler()
+          const { captured, handler } = yield* makeGitHubTestHandler()
           const queryBody = JSON.stringify({ query: 'query { viewer { login } }' })
           const mutationByNode = JSON.stringify({
             query: 'mutation($id: ID!) { addComment(input: { subjectId: $id, body: "ok" }) { clientMutationId } }',
@@ -304,13 +358,13 @@ describe('github graphql routing', () => {
   )
 })
 
-describe('gateway middleware and health routing', () => {
+describe('auth-proxy-github health and host isolation', () => {
   it.effect(
-    'injects GitHub public read-only token on github.com GET, serves /_health, and fails closed for unmatched hosts',
+    'injects GitHub public read-only token on github.com GET, serves /_health, and fails closed for non-GitHub hosts',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { captured, handler } = yield* makeTestHandler()
+          const { captured, handler } = yield* makeGitHubTestHandler()
 
           const githubGet = yield* invokeWebHandler(
             handler,
@@ -319,71 +373,34 @@ describe('gateway middleware and health routing', () => {
               method: 'GET',
             }),
           )
-          const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy.workers.dev/_health'))
-          const unmatched = yield* invokeWebHandler(handler, new Request('https://example.com/anything'))
+          const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy-github.internal/_health'))
+          const rejectedHosts = [
+            new Request('https://fatedb-api.totto2727.dev/api/graphs'),
+            new Request('https://projektor-api.totto2727.dev/v1/issues'),
+            new Request('https://context7.com/api/v1/search'),
+            new Request('https://example.com/anything'),
+          ]
+          const rejectedStatuses = yield* Effect.forEach(rejectedHosts, (request) =>
+            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+          )
           const forwarded = yield* Ref.get(captured)
 
-          expect([githubGet.status, health.status, unmatched.status]).toStrictEqual([
-            httpStatusOk,
-            httpStatusOk,
-            httpStatusForbidden,
-          ])
+          expect([githubGet.status, health.status]).toStrictEqual([httpStatusOk, httpStatusOk])
+          expect(rejectedStatuses).toStrictEqual(rejectedHosts.map(() => httpStatusForbidden))
           expect(forwarded[firstIndex]?.authorization).toBe(expectedBasic('ghp_public_readonly_token'))
         }),
       ),
   )
-
-  it.effect('streams request and response bodies transparently through GatewayMiddleware next()', () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const capturedNext: { authorization: string | undefined; bodyText: string } = {
-          authorization: undefined,
-          bodyText: '',
-        }
-        const chunkPayload = 'streaming-projektor-request'
-        const responsePayload = 'streaming-projektor-response'
-
-        const runtime = createAuthProxyRuntime(testEnv)
-        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
-
-        const request = new Request('https://projektor-api.totto2727.dev/v1/issues', {
-          body: chunkPayload,
-          headers: { 'content-type': 'application/json' },
-          method: 'POST',
-        })
-
-        const response = yield* invokeGateway({
-          next: async (forwardedRequest) => {
-            capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
-            capturedNext.bodyText = await forwardedRequest.text()
-            return new Response(responsePayload, {
-              headers: { 'content-type': 'application/json' },
-              status: httpStatusOk,
-            })
-          },
-          request,
-          runtime,
-        })
-        const responseText = yield* readResponseText(response)
-
-        expect(response.status).toBe(httpStatusOk)
-        expect(responseText).toBe(responsePayload)
-        expect(capturedNext.authorization).toBe('Bearer projektor-token')
-        expect(capturedNext.bodyText).toBe(chunkPayload)
-      }),
-    ),
-  )
 })
 
-describe('fatedb service binding proxy and gateway auth', () => {
+describe('auth-proxy-fatedb worker', () => {
   it.effect(
-    'blocks direct fetch and unauthenticated Gateway requests, and passes authenticated WARP traffic to FATEDB without tokens',
+    'blocks direct fetch, unauthenticated Gateway, and non-FateDB hosts, and passes authenticated WARP traffic to FATEDB without tokens',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const captured: { authorization: string | undefined; bodyText: string; method: string; url: string }[] = []
-          const mockEnv = {
-            ...testEnv,
+          const runtime = createFateDbProxyRuntime({
             FATEDB: {
               fetch: async (forwarded: Request): Promise<Response> => {
                 const bodyText = await forwarded.text()
@@ -396,10 +413,13 @@ describe('fatedb service binding proxy and gateway auth', () => {
                 return new Response('fatedb-response', { status: httpStatusOk })
               },
             },
-          }
-          const runtime = createAuthProxyRuntime(mockEnv)
+          })
           yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
+          const health = yield* invokeWebHandler(
+            runtime.handleFetch,
+            new Request('https://auth-proxy-fatedb.internal/_health'),
+          )
           const directFetchRes = yield* invokeWebHandler(runtime.handleFetch, makeFateDbRequest())
           const unauthenticatedGatewayRes = yield* invokeGateway({
             context: makeGatewayContext(async () => {
@@ -419,6 +439,12 @@ describe('fatedb service binding proxy and gateway auth', () => {
             request: makeFateDbRequest(),
             runtime,
           })
+          const otherHostGatewayRes = yield* invokeGateway({
+            context: makeGatewayContext(),
+            next: unusedGatewayNext,
+            request: new Request('https://github.com/totto2727-org/auth-proxy'),
+            runtime,
+          })
           const countBeforeAuth = captured.length
 
           const authenticatedGatewayRes = yield* invokeGateway({
@@ -430,11 +456,20 @@ describe('fatedb service binding proxy and gateway auth', () => {
           const responseText = yield* readResponseText(authenticatedGatewayRes)
 
           expect([
+            health.status,
             directFetchRes.status,
             unauthenticatedGatewayRes.status,
             failedIdentityGatewayRes.status,
+            otherHostGatewayRes.status,
             authenticatedGatewayRes.status,
-          ]).toStrictEqual([httpStatusForbidden, httpStatusForbidden, httpStatusForbidden, httpStatusOk])
+          ]).toStrictEqual([
+            httpStatusOk,
+            httpStatusForbidden,
+            httpStatusForbidden,
+            httpStatusForbidden,
+            httpStatusForbidden,
+            httpStatusOk,
+          ])
           expect(countBeforeAuth).toBe(zeroCalls)
           expect(captured).toHaveLength(singleCall)
           expect(captured[firstIndex]).toStrictEqual({

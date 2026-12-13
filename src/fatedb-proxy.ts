@@ -1,11 +1,13 @@
 import { Context, Effect, Layer, Option, Result } from 'effect'
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 
+import type { FateDbProxyEnv } from '#alchemy'
+
 import { GatewayAuth } from './gateway-auth.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import { makeUpstreamError } from './upstream.ts'
 
-export type FateDbFetcher = Pick<Cloudflare.Env['FATEDB'], 'fetch'>
+export type FateDbFetcher = Pick<FateDbProxyEnv['FATEDB'], 'fetch'>
 
 export class FateDbBinding extends Context.Service<FateDbBinding, Option.Option<FateDbFetcher>>()(
   'auth-proxy/FateDbBinding',

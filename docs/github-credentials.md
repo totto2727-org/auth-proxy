@@ -1,6 +1,6 @@
 # GitHub Credentials Setup
 
-This guide explains how to create and register the GitHub credentials that `auth-proxy` needs.
+This guide explains how to create and register the GitHub credentials that the `auth-proxy-github` Worker needs.
 
 | Name                       | Kind     | Used for                                                                                                                                                                                                                                                             | How to get the value                                                                       |
 | -------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |

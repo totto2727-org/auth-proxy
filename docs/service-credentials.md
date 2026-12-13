@@ -1,6 +1,6 @@
 # Service API Credentials Setup
 
-This guide explains the required permissions, excluded permissions, and issuance steps for the four service API tokens that `auth-proxy` injects as Bearer tokens.
+This guide explains the required permissions, excluded permissions, and issuance steps for the four service API tokens that the `auth-proxy-api-token` Worker injects as Bearer tokens.
 
 | Name                           | Kind   | Target hosts / paths                                               | Required permissions / scope                                                                                                        | How to get the value                                                                |
 | ------------------------------ | ------ | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -9,7 +9,7 @@ This guide explains the required permissions, excluded permissions, and issuance
 | `MONID_API_KEY`                | Secret | `api.monid.ai`                                                     | `Runs` (`create`, `get`, `list`, `update`), `Resources` (`read`, `create`, `update`, `delete`), `Wallet` (`read`), `Usage` (`read`) | [§3. Create `MONID_API_KEY`](#3-create-monid_api_key)                               |
 | `PROJEKTOR_API_TOKEN`          | Secret | `projektor-api.totto2727.dev`                                      | Workspace-scoped token with `["read", "write"]` (or `["read"]` for read-only); bounded by the issuing user's workspace role         | [§4. Create `PROJEKTOR_API_TOKEN`](#4-create-projektor_api_token)                   |
 
-The declarative Bearer-token routing for all four services is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts) and [`src/router.ts`](../src/router.ts). Register all four secrets as described in [§5](#5-register-the-secrets-in-the-production-environment).
+The declarative Bearer-token routing for all four services is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts) and [`src/workers/api-token-runtime.ts`](../src/workers/api-token-runtime.ts). Register all four secrets as described in [§5](#5-register-the-secrets-in-the-production-environment).
 
 ## 1. Create `CLOUDFLARE_BROWSER_RUN_TOKEN`
 
