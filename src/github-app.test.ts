@@ -19,6 +19,7 @@ import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
+import { AuthProxyPolicyLive } from './policy.ts'
 
 const rsaModulusLength = 2048
 const jwtPartsCount = 3
@@ -116,18 +117,22 @@ const githubAppTestLayer = Layer.unwrap(
         GH_APP_PRIVATE_KEY: privateKeyPem,
       }),
     )
-    return Layer.mergeAll(
-      configLayer,
-      GitHubAppTokenProviderLive(),
-      Layer.succeed(GitHubAppMockRecorder, { tokenCalls }),
-    ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test layer wires mock HttpClient into GitHubAppTokenProviderLive.
-      Layer.provide(Layer.succeed(HttpClient.HttpClient, mockHttpClient)),
+    const mockHttpClientLayer = Layer.succeed(HttpClient.HttpClient, mockHttpClient)
+    const recorderLayer = Layer.succeed(GitHubAppMockRecorder, { tokenCalls })
+    return GitHubAppTokenProviderLive.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides mock recorder.
+      Layer.provideMerge(recorderLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides mock HttpClient.
+      Layer.provideMerge(mockHttpClientLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides AuthProxyPolicyLive.
+      Layer.provideMerge(AuthProxyPolicyLive),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides GitHub App ConfigProvider.
+      Layer.provideMerge(configLayer),
     )
   }),
 ).pipe(
   // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides WebCrypto Signature for key generation and JWT signing.
-  Layer.provide(signatureTestLayer),
+  Layer.provideMerge(signatureTestLayer),
 )
 
 describe('github app dynamic installation lookup and cache', () => {

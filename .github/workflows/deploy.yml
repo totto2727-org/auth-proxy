@@ -35,7 +35,6 @@ jobs:
           CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
           MONID_API_KEY: ${{ secrets.MONID_API_KEY }}
           PROJEKTOR_API_TOKEN: ${{ secrets.PROJEKTOR_API_TOKEN }}
-          TURSO_API_TOKEN: ${{ secrets.TURSO_API_TOKEN }}
         run: |
           eval "$(nix print-dev-env "$GITHUB_WORKSPACE#ci")"
           vp run deploy

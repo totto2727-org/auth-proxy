@@ -1,13 +1,15 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { Context, Layer } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import { FetchHttpClient, HttpEffect } from 'effect/http'
-import type { HttpClient } from 'effect/http'
+import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 
 import { configProviderLayerFromWorkerEnv } from './config.ts'
+import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
+import type { FateDbFetcher } from './fatedb-proxy.ts'
+import { GatewayAuth, GatewayAuthDeny, makeGatewayAuthFromContext } from './gateway-auth.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
-import { dispatchProxyRequest } from './router.ts'
-import { TursoDbTokenProviderLive } from './turso-token.ts'
+import { AuthProxyPolicyLive } from './policy.ts'
+import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
 import { makeGatewayNextUpstreamTransport, UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
 
 export interface AuthProxyRuntime {
@@ -16,24 +18,35 @@ export interface AuthProxyRuntime {
   dispose: () => Promise<void>
 }
 
-// Single top-level composition root: explicitly wires every application layer in one flat pass.
-export const createAuthProxyRuntime = (
-  env: object,
-  httpClientLayer: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
-): AuthProxyRuntime => {
-  const signatureLayer = Signature.layerWebCrypto.pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root wires SecureRandom into WebCrypto Signature.
-    Layer.provide(SecureRandom.layerWebCrypto),
+export type AuthProxyRuntimeEnv = Partial<Omit<Cloudflare.Env, 'FATEDB'>> & {
+  FATEDB?: FateDbFetcher | undefined
+}
+
+// Single top-level composition root: explicitly wires every application layer in one pipeline.
+export const createAuthProxyRuntime = (env: AuthProxyRuntimeEnv): AuthProxyRuntime => {
+  const appLayer = ProxyRouterLive.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
+    Layer.provideMerge(GitHubAppTokenProviderLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
+    Layer.provideMerge(UpstreamTransportFromHttpClient),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbBinding from Worker env.
+    Layer.provideMerge(makeFateDbBindingLayer(env.FATEDB)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
+    Layer.provideMerge(GatewayAuthDeny),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.
+    Layer.provideMerge(Signature.layerWebCrypto),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto SecureRandom.
+    Layer.provideMerge(SecureRandom.layerWebCrypto),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient.
+    Layer.provideMerge(FetchHttpClient.layer),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides AuthProxyPolicyLive.
+    Layer.provideMerge(AuthProxyPolicyLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
+    Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Worker env ConfigProvider.
+    Layer.provideMerge(configProviderLayerFromWorkerEnv(env)),
   )
-  const appLayer = Layer.mergeAll(
-    configProviderLayerFromWorkerEnv(env),
-    GitHubAppTokenProviderLive(),
-    TursoDbTokenProviderLive(),
-    UpstreamTransportFromHttpClient,
-  ).pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Top-level composition root supplies HttpClient and Signature to all application services.
-    Layer.provideMerge(Layer.mergeAll(httpClientLayer, signatureLayer)),
-  )
+
   const webHandler = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, appLayer)
 
   return {
@@ -42,11 +55,11 @@ export const createAuthProxyRuntime = (
       const response = await webHandler.handler(request)
       return response
     },
-    handleGateway: async (request, _context, next) => {
-      const response = await webHandler.handler(
-        request,
-        Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)),
+    handleGateway: async (request, context, next) => {
+      const requestContext = Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)).pipe(
+        Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
       )
+      const response = await webHandler.handler(request, requestContext)
       return response
     },
   }
