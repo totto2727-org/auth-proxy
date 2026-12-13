@@ -127,6 +127,28 @@ const resolveGraphQLMutationOwner = (
     return resolvedOwner.value
   })
 
+const readAllToken: Effect.Effect<Redacted.Redacted, Config.ConfigError> = Effect.gen(function* () {
+  return yield* secretConfig('GH_READ_ALL_TOKEN')
+})
+
+/*
+ * Reads use the GitHub App installation token when the owner is allowed and has the App installed, so private
+ * repositories of every allowed owner are readable. Other owners (external or without an installation) use
+ * `GH_READ_ALL_TOKEN`. The proxy does not retry with the other token when the upstream returns 403 or 404.
+ */
+const selectReadTokenForOwner = (
+  owner: string,
+): Effect.Effect<
+  Redacted.Redacted,
+  Config.ConfigError | DomainProxyError,
+  GitHubAppTokenProvider | Signature.Signature
+> =>
+  Effect.gen(function* () {
+    const appTokenProvider = yield* GitHubAppTokenProvider
+    const appToken = yield* appTokenProvider.findInstallationTokenForOwner(owner)
+    return Option.isSome(appToken) ? appToken.value : yield* readAllToken
+  })
+
 const forwardGitRead = Effect.gen(function* () {
   const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
   return yield* forwardWithInjectedHeader({
@@ -134,6 +156,21 @@ const forwardGitRead = Effect.gen(function* () {
     headerValue: basicAuthHeader(readToken),
   })
 })
+
+const forwardGitReadForOwner = (
+  owner: string,
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  Config.ConfigError | DomainProxyError | UpstreamError,
+  GitHubAppTokenProvider | HttpServerRequest.HttpServerRequest | Signature.Signature | UpstreamTransport
+> =>
+  Effect.gen(function* () {
+    const readToken = yield* selectReadTokenForOwner(owner)
+    return yield* forwardWithInjectedHeader({
+      headerName: 'authorization',
+      headerValue: basicAuthHeader(readToken),
+    })
+  })
 
 const forwardGitReceivePack = (
   owner: string,
@@ -164,6 +201,37 @@ const forwardRestRead = Effect.gen(function* () {
   })
 })
 
+const forwardRestReadForOwnerPath = Effect.gen(function* () {
+  const { owner } = yield* decodeOwnerPathParams
+  const readToken = yield* selectReadTokenForOwner(owner)
+  return yield* forwardWithInjectedHeader({
+    headerName: 'authorization',
+    headerValue: bearerAuthHeader(readToken),
+  })
+})
+
+const selectGraphQLReadToken = (
+  bodyBytes: Uint8Array,
+): Effect.Effect<
+  Redacted.Redacted,
+  Config.ConfigError | DomainProxyError,
+  GitHubAppTokenProvider | Signature.Signature
+> =>
+  Effect.gen(function* () {
+    const hint = yield* extractGraphQLTargetHint(bodyBytes)
+    /*
+     * Only an owner named in the variables selects the App token. A node ID is not resolved for reads: the resolver
+     * uses `GH_READ_ALL_TOKEN`, which cannot see the private nodes that would need the App token.
+     */
+    return yield* Match.value(hint).pipe(
+      Match.tagsExhaustive({
+        NodeId: () => readAllToken,
+        Owner: ({ owner }) => selectReadTokenForOwner(owner),
+        Unknown: () => readAllToken,
+      }),
+    )
+  })
+
 const forwardRestWriteForOwner = (
   owner: string,
 ): Effect.Effect<
@@ -193,7 +261,7 @@ const authorizeGraphQL = Effect.gen(function* () {
   const classification = yield* classifyGraphQLPayload(bodyBytes)
   const token = yield* Match.value(classification).pipe(
     Match.tagsExhaustive({
-      PureReadQuery: () => secretConfig('GH_READ_ALL_TOKEN'),
+      PureReadQuery: () => selectGraphQLReadToken(bodyBytes),
       RequiresAppToken: () =>
         Effect.gen(function* () {
           const owner = yield* resolveGraphQLMutationOwner(bodyBytes)
@@ -215,7 +283,7 @@ export const githubDotComRoutes = [
     '/:owner/:repo/info/refs',
     Effect.gen(function* () {
       const { owner, service } = yield* decodeGitInfoRefsParams
-      return service === 'git-receive-pack' ? yield* forwardGitReceivePack(owner) : yield* forwardGitRead
+      return service === 'git-receive-pack' ? yield* forwardGitReceivePack(owner) : yield* forwardGitReadForOwner(owner)
     }),
   ),
   HttpRouter.route(
@@ -226,7 +294,14 @@ export const githubDotComRoutes = [
       return yield* forwardGitReceivePack(owner)
     }),
   ),
-  HttpRouter.route('POST', '/:owner/:repo/git-upload-pack', forwardGitRead),
+  HttpRouter.route(
+    'POST',
+    '/:owner/:repo/git-upload-pack',
+    Effect.gen(function* () {
+      const { owner } = yield* decodeOwnerPathParams
+      return yield* forwardGitReadForOwner(owner)
+    }),
+  ),
   HttpRouter.route('GET', '/*', forwardGitRead),
 ]
 
@@ -239,11 +314,15 @@ export const githubUploadsRoutes = [
       return yield* forwardRestWriteForOwner(owner)
     }),
   ),
+  HttpRouter.route('GET', '/repos/:owner/:repo', forwardRestReadForOwnerPath),
+  HttpRouter.route('GET', '/repos/:owner/:repo/*', forwardRestReadForOwnerPath),
   HttpRouter.route('GET', '/*', forwardRestRead),
 ]
 
 export const githubApiRoutes = [
   HttpRouter.route('POST', '/graphql', authorizeGraphQL),
+  HttpRouter.route('GET', '/orgs/:owner', forwardRestReadForOwnerPath),
+  HttpRouter.route('GET', '/orgs/:owner/*', forwardRestReadForOwnerPath),
   ...githubUploadsRoutes,
   ...routesForMethods(
     restWriteMethods,

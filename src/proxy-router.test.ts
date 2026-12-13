@@ -1,47 +1,17 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
-import { Data, Effect, Layer, Match, Option, Predicate, Ref, Schema } from 'effect'
-import type { Scope } from 'effect'
-import { SecureRandom, Signature } from 'effect/crypto'
-import { Base64 } from 'effect/encoding'
-import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
+import { Data, Effect, Option, Ref } from 'effect'
 
-import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
-import { GatewayAuthDeny } from './gateway-auth.ts'
-import type { GatewayAuth } from './gateway-auth.ts'
 import { createAuthProxyRuntime } from './gateway-middleware.ts'
-import type { AuthProxyRuntime, AuthProxyRuntimeEnv } from './gateway-middleware.ts'
-import { GitHubAppTokenProviderStatic } from './github-app.ts'
+import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { AuthProxyPolicyLive } from './policy.ts'
-import type { AuthProxyPolicy } from './policy.ts'
-import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { UpstreamTransport } from './upstream.ts'
+import { expectedBasic, invokeWebHandler, makeTestHandler, runPromise, testEnv } from './proxy-test-harness.ts'
 
-const emptyBufferLength = 0
 const firstIndex = 0
 const httpsPort = 443
 const testSourcePort = 50_000
 const zeroCalls = 0
 const singleCall = 1
-
-const testEnv: AuthProxyRuntimeEnv = {
-  CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
-  CONTEXT7_API_KEY: 'ctx7-token',
-  GH_READ_ALL_TOKEN: 'ghp_read_all_token',
-  MONID_API_KEY: 'monid-token',
-  PROJEKTOR_API_TOKEN: 'projektor-token',
-}
-
-interface CapturedForward {
-  url: string
-  method: string
-  authorization: string | undefined
-  bodyText: string
-}
-
-type WebRequestHandler = (request: Request) => Promise<Response>
 
 const makeGatewayContext = (
   identityFn: GatewayMiddlewareContext['identity'] = async () => {
@@ -65,18 +35,6 @@ const makeGatewayContext = (
   srcPort: testSourcePort,
   uri: 'https://fatedb-api.totto2727.dev/api/graphs',
 })
-
-const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
-  Effect.promise(async () => {
-    const result = await thunk()
-    return result
-  })
-
-const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
-  runPromise(async () => {
-    const response = await handler(request)
-    return response
-  })
 
 class TestIdentityLookupError extends Data.TaggedError('TestIdentityLookupError')<{
   message: string
@@ -107,92 +65,6 @@ const readResponseText = (response: Response): Effect.Effect<string> =>
     const text = await response.text()
     return text
   })
-
-const GraphQLVariablesIdStruct = Schema.Struct({
-  id: Schema.optional(Schema.String),
-})
-
-const GraphQLNodeVariablesSchema = Schema.Struct({
-  variables: Schema.optional(GraphQLVariablesIdStruct),
-})
-
-const decodeGraphQLNodeVariables = Schema.decodeUnknownOption(Schema.fromJsonString(GraphQLNodeVariablesSchema))
-
-const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string, unknown> => {
-  if (nodeId === 'R_allowed_node') {
-    return { data: { node: { repository: { owner: { login: 'totto2727-org' } } } } }
-  }
-  if (nodeId === 'R_external_node') {
-    return { data: { node: { repository: { owner: { login: 'external-org' } } } } }
-  }
-  return { data: { node: undefined } }
-}
-
-const mockGraphQLHttpClient = HttpClient.make((request) => {
-  const bodyText = Match.value(request.body).pipe(
-    Match.tag('Uint8Array', ({ body }) => new TextDecoder().decode(body)),
-    Match.tag('Raw', ({ body }) => (Predicate.isString(body) ? body : '')),
-    Match.orElse(() => ''),
-  )
-  const parsed = decodeGraphQLNodeVariables(bodyText)
-  const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
-  const payload = resolveMockNodeOwnerPayload(nodeId)
-  return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(payload, { status: httpStatusOk })))
-})
-
-const makeTestHandler = (
-  policyLayer?: Layer.Layer<AuthProxyPolicy>,
-  gatewayAuthLayer: Layer.Layer<GatewayAuth> = GatewayAuthDeny,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
-  Effect.gen(function* () {
-    const captured = yield* Ref.make<CapturedForward[]>([])
-    const transportLayer = Layer.succeed(UpstreamTransport, {
-      forward: ({ bodyOverride, headers, request, targetUrl }) =>
-        Effect.gen(function* () {
-          const bodyBytes =
-            bodyOverride ??
-            new Uint8Array(
-              yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
-            )
-          const entry: CapturedForward = {
-            authorization: headers['authorization'],
-            bodyText: new TextDecoder().decode(bodyBytes),
-            method: request.method,
-            url: targetUrl.toString(),
-          }
-          yield* Ref.update(captured, (items) => [...items, entry])
-          return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
-        }),
-    })
-    const fateDbLayer = makeFateDbBindingLayer(undefined)
-    const testLayer = ProxyRouterLive.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
-      Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides FateDbBinding layer.
-      Layer.provideMerge(fateDbLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuth layer.
-      Layer.provideMerge(gatewayAuthLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides mock GraphQL HttpClient.
-      Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, mockGraphQLHttpClient)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
-      Layer.provideMerge(Signature.layerWebCrypto),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto SecureRandom.
-      Layer.provideMerge(SecureRandom.layerWebCrypto),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
-      Layer.provideMerge(transportLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides AuthProxyPolicy.
-      Layer.provideMerge(policyLayer ?? AuthProxyPolicyLive),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
-      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides test env ConfigProvider.
-      Layer.provideMerge(configProviderLayerFromWorkerEnv(testEnv)),
-    )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
-    yield* Effect.addFinalizer(() => runPromise(dispose))
-    return { captured, handler }
-  })
-
-const expectedBasic = (token: string): string => `Basic ${Base64.encode(`x-access-token:${token}`)}`
 
 const unusedGatewayNext: GatewayMiddlewareNext = async () => {
   const response = await Promise.resolve(new Response('unexpected-next', { status: httpStatusForbidden }))

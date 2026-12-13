@@ -60,10 +60,24 @@ interface InstallationsCache {
   fetchedAtMillis: number
 }
 
+/*
+ * `refreshOnMiss` re-fetches the installation list when a fresh cache lacks the owner, so a newly installed owner works
+ * at once for writes. `trustFreshCache` treats a fresh cache miss as "not installed" so reads to uninstalled allowed
+ * owners do not call `GET /app/installations` on every request.
+ */
+type InstallationCacheMissPolicy = 'refreshOnMiss' | 'trustFreshCache'
+
+const normalizeGitHubOwner = (owner: string): string => String.toLowerCase(String.trim(owner))
+
 export interface GitHubAppTokenProviderShape {
+  // Write path: fails with `ProxyForbidden` unless the owner is allowed and has the App installed.
   getInstallationTokenForOwner: (
     owner: string,
   ) => Effect.Effect<Redacted.Redacted, DomainProxyError, Signature.Signature>
+  // Read path: returns `Option.none()` when the owner is not allowed or has no App installation.
+  findInstallationTokenForOwner: (
+    owner: string,
+  ) => Effect.Effect<Option.Option<Redacted.Redacted>, DomainProxyError, Signature.Signature>
 }
 
 export class GitHubAppTokenProvider extends Context.Service<GitHubAppTokenProvider, GitHubAppTokenProviderShape>()(
@@ -239,9 +253,10 @@ export const GitHubAppTokenProviderLive: Layer.Layer<
     const installationsRef = yield* SynchronizedRef.make<Option.Option<InstallationsCache>>(Option.none())
     const tokensRef = yield* SynchronizedRef.make<Record<string, CachedToken>>(Record.empty())
 
-    const resolveInstallationId = (
+    const lookupInstallationId = (
       normalizedOwner: string,
-    ): Effect.Effect<number, DomainProxyError, Signature.Signature> =>
+      cacheMissPolicy: InstallationCacheMissPolicy,
+    ): Effect.Effect<Option.Option<number>, DomainProxyError, Signature.Signature> =>
       SynchronizedRef.modifyEffect(installationsRef, (current) =>
         Effect.gen(function* () {
           const nowMillis = yield* Clock.currentTimeMillis
@@ -249,53 +264,72 @@ export const GitHubAppTokenProviderLive: Layer.Layer<
             Option.isSome(current) && nowMillis - current.value.fetchedAtMillis < installationCacheTtlMillis
           if (isFresh) {
             const cached = Record.get(current.value.byOwner, normalizedOwner)
-            if (Option.isSome(cached)) {
-              return [cached.value, current] as const
+            if (Option.isSome(cached) || cacheMissPolicy === 'trustFreshCache') {
+              return [cached, current] as const
             }
           }
           const refreshed = yield* fetchInstallationsByOwner(policy.githubApiBaseUrl, httpClient)
-          const found = Record.get(refreshed.byOwner, normalizedOwner)
-          if (Option.isNone(found)) {
-            return yield* Effect.fail(
-              makeDomainProxyError.ProxyForbidden({
-                reason: `GitHub App is not installed on allowed owner ${normalizedOwner}`,
-              }),
-            )
+          return [Record.get(refreshed.byOwner, normalizedOwner), Option.some(refreshed)] as const
+        }),
+      )
+
+    const issueInstallationToken = (
+      normalizedOwner: string,
+      cacheMissPolicy: InstallationCacheMissPolicy,
+    ): Effect.Effect<Option.Option<Redacted.Redacted>, DomainProxyError, Signature.Signature> =>
+      SynchronizedRef.modifyEffect(tokensRef, (currentMap) =>
+        Effect.gen(function* () {
+          const nowMillis = yield* Clock.currentTimeMillis
+          const existing = Record.get(currentMap, normalizedOwner)
+          if (Option.isSome(existing) && existing.value.expiresAtMillis - tokenRefreshMarginMillis > nowMillis) {
+            return [Option.some(existing.value.token), currentMap] as const
           }
-          return [found.value, Option.some(refreshed)] as const
+          const installationId = yield* lookupInstallationId(normalizedOwner, cacheMissPolicy)
+          if (Option.isNone(installationId)) {
+            return [Option.none<Redacted.Redacted>(), currentMap] as const
+          }
+          const fresh = yield* requestInstallationToken({
+            apiBaseUrl: policy.githubApiBaseUrl,
+            httpClient,
+            installationId: installationId.value,
+          })
+          return [Option.some(fresh.token), Record.set(currentMap, normalizedOwner, fresh)] as const
         }),
       )
 
     const getInstallationTokenForOwner = (
       owner: string,
-    ): Effect.Effect<Redacted.Redacted, DomainProxyError, Signature.Signature> => {
-      const normalizedOwner = String.toLowerCase(String.trim(owner))
-      if (!isAllowedGitHubOwner(normalizedOwner, policy.githubAllowedOwners)) {
-        return Effect.fail(
-          makeDomainProxyError.ProxyForbidden({
-            reason: `GitHub App token issuance is restricted to allowed owners (rejected: ${owner})`,
-          }),
-        )
-      }
-      return SynchronizedRef.modifyEffect(tokensRef, (currentMap) =>
-        Effect.gen(function* () {
-          const nowMillis = yield* Clock.currentTimeMillis
-          const existing = Record.get(currentMap, normalizedOwner)
-          if (Option.isSome(existing) && existing.value.expiresAtMillis - tokenRefreshMarginMillis > nowMillis) {
-            return [existing.value.token, currentMap] as const
-          }
-          const installationId = yield* resolveInstallationId(normalizedOwner)
-          const fresh = yield* requestInstallationToken({
-            apiBaseUrl: policy.githubApiBaseUrl,
-            httpClient,
-            installationId,
-          })
-          return [fresh.token, Record.set(currentMap, normalizedOwner, fresh)] as const
-        }),
-      )
+    ): Effect.Effect<Redacted.Redacted, DomainProxyError, Signature.Signature> =>
+      Effect.gen(function* () {
+        const normalizedOwner = normalizeGitHubOwner(owner)
+        if (!isAllowedGitHubOwner(normalizedOwner, policy.githubAllowedOwners)) {
+          return yield* Effect.fail(
+            makeDomainProxyError.ProxyForbidden({
+              reason: `GitHub App token issuance is restricted to allowed owners (rejected: ${owner})`,
+            }),
+          )
+        }
+        const token = yield* issueInstallationToken(normalizedOwner, 'refreshOnMiss')
+        if (Option.isNone(token)) {
+          return yield* Effect.fail(
+            makeDomainProxyError.ProxyForbidden({
+              reason: `GitHub App is not installed on allowed owner ${normalizedOwner}`,
+            }),
+          )
+        }
+        return token.value
+      })
+
+    const findInstallationTokenForOwner = (
+      owner: string,
+    ): Effect.Effect<Option.Option<Redacted.Redacted>, DomainProxyError, Signature.Signature> => {
+      const normalizedOwner = normalizeGitHubOwner(owner)
+      return isAllowedGitHubOwner(normalizedOwner, policy.githubAllowedOwners)
+        ? issueInstallationToken(normalizedOwner, 'trustFreshCache')
+        : Effect.succeed(Option.none())
     }
 
-    return { getInstallationTokenForOwner }
+    return { findInstallationTokenForOwner, getInstallationTokenForOwner }
   }),
 )
 
@@ -306,10 +340,15 @@ export const GitHubAppTokenProviderStatic = (
     GitHubAppTokenProvider,
     Effect.gen(function* () {
       const policy = yield* AuthProxyPolicy
+      const redactedToken = Predicate.isString(token) ? Redacted.make(token) : token
       return {
+        findInstallationTokenForOwner: (owner) =>
+          Effect.succeed(
+            isAllowedGitHubOwner(owner, policy.githubAllowedOwners) ? Option.some(redactedToken) : Option.none(),
+          ),
         getInstallationTokenForOwner: (owner) =>
           isAllowedGitHubOwner(owner, policy.githubAllowedOwners)
-            ? Effect.succeed(Predicate.isString(token) ? Redacted.make(token) : token)
+            ? Effect.succeed(redactedToken)
             : Effect.fail(
                 makeDomainProxyError.ProxyForbidden({
                   reason: `GitHub App token issuance is restricted to allowed owners (rejected: ${owner})`,
