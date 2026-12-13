@@ -1,74 +1,157 @@
 # GitHub Credentials Setup
 
-This guide explains how to create and register the GitHub credentials required by `auth-proxy`:
+This guide explains how to create and register the GitHub credentials that `auth-proxy` needs.
 
-- `GH_APP_ID` (Variable) and `GH_APP_PRIVATE_KEY` (Secret) — used to mint short-lived installation tokens for write operations on allowed owners (`totto2727`, `totto2727-*` by default).
-- `GH_READ_ALL_TOKEN` (Secret) — used as a read-only fallback token for pure read requests (REST `GET`/`HEAD` and GraphQL queries).
+| Name                 | Kind     | Used for                                                                                                                                                                          | How to get the value                                                                       |
+| -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `GH_APP_ID`          | Variable | Signing GitHub App JWTs to mint short-lived installation tokens for write requests to allowed owners (`totto2727`, `totto2727-*` by default)                                      | [§3. Get the App ID](#3-get-the-app-id-generate-a-private-key-and-install-the-app)         |
+| `GH_APP_PRIVATE_KEY` | Secret   | Same as `GH_APP_ID` (the PEM key signs the JWT)                                                                                                                                   | [§3. Generate a private key](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
+| `GH_READ_ALL_TOKEN`  | Secret   | Read-only fallback token for pure read requests (Git fetch, REST `GET`/`HEAD`, and GraphQL queries) and for resolving the owner of a GraphQL node ID before a mutation is allowed | [§4. Create `GH_READ_ALL_TOKEN`](#4-create-gh_read_all_token)                              |
+
+The routing that selects the token is in [`src/github-proxy.ts`](../src/github-proxy.ts). Register all three values as described in [§5](#5-register-the-values-in-the-production-environment).
 
 ## 1. Create the GitHub App
 
-1. Open GitHub and navigate to **Organization Settings -> Developer settings -> GitHub Apps -> New GitHub App** (for example under `totto2727-org`, or your personal account settings).
-2. Configure the basic fields:
-   - **GitHub App name**: e.g. `totto2727-auth-proxy`
-   - **Homepage URL**: `https://github.com/totto2727-org/auth-proxy`
-   - **Webhook**: Uncheck **Active** (`auth-proxy` does not receive GitHub webhooks).
-   - **Where can this GitHub App be installed?**: Select **Any account**. This allows the same GitHub App to be installed across multiple organizations and personal accounts (such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles`).
+Official guide: [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
 
-## 2. Configure Minimum Repository Permissions
+1. Open the **New GitHub App** page of the account that will own the App:
+   - Organization (for example `totto2727-org`): [github.com/organizations/totto2727-org/settings/apps/new](https://github.com/organizations/totto2727-org/settings/apps/new)
+   - Personal account: [github.com/settings/apps/new](https://github.com/settings/apps/new)
+2. Set the basic fields:
 
-Set only the minimum required **Repository permissions**:
+   | Field                                       | Value                                         | Reason                                                                                                                                                                                                                                                                                                                                             |
+   | ------------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | **GitHub App name**                         | For example `totto2727-auth-proxy`            | The name must be unique across GitHub.                                                                                                                                                                                                                                                                                                             |
+   | **Homepage URL**                            | `https://github.com/totto2727-org/auth-proxy` | GitHub accepts a public repository URL when the App has no dedicated website.                                                                                                                                                                                                                                                                      |
+   | **Webhook** → **Active**                    | Cleared                                       | `auth-proxy` does not receive GitHub webhooks.                                                                                                                                                                                                                                                                                                     |
+   | **Where can this GitHub App be installed?** | **Any account**                               | One App can then be installed on several accounts (`totto2727`, `totto2727-org`, `totto2727-dotfiles`, and so on). This makes the App public, so any GitHub user can install it. See [Making a GitHub App public or private](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private). |
 
-| Permission    | Access level     | Purpose                                                      |
-| ------------- | ---------------- | ------------------------------------------------------------ |
-| Contents      | `Read and write` | Read repositories, push commits and branches, update files   |
-| Pull requests | `Read and write` | Open, update, review, and comment on pull requests           |
-| Issues        | `Read and write` | Open, update, label, and comment on issues                   |
-| Metadata      | `Read-only`      | Required by GitHub for repository and installation discovery |
+3. Set the permissions in [§2](#2-configure-github-app-permissions), then click **Create GitHub App**.
+
+## 2. Configure GitHub App permissions
+
+Grant only these **Repository permissions**. Each permission name links to the list of endpoints that it allows in [Permissions required for GitHub Apps](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
+
+| Permission                                                                                                                                    | Access level     | `auth-proxy` path that uses it                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Contents](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-contents)           | `Read and write` | Git push over HTTPS (`info/refs?service=git-receive-pack` and `git-receive-pack` on `github.com`), REST writes to contents, branches, and releases (including release asset uploads on `uploads.github.com`), and GraphQL mutations |
+| [Pull requests](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-pull-requests) | `Read and write` | REST writes under `/repos/{owner}/{repo}/pulls` and GraphQL mutations that open, update, review, or comment on pull requests                                                                                                        |
+| [Issues](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-issues)               | `Read and write` | REST writes under `/repos/{owner}/{repo}/issues` and GraphQL mutations that open, update, label, or comment on issues                                                                                                               |
+| [Metadata](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-metadata)           | `Read-only`      | Basic repository information (for example `GET /repos/{owner}/{repo}`). Read-only is the only access level for this permission.                                                                                                     |
+
+All of these paths use the installation token of the target owner. They are implemented in [`src/github-proxy.ts`](../src/github-proxy.ts) (`forwardGitReceivePack`, `forwardRestWriteForOwner`, and `authorizeGraphQL`). GraphQL mutations are classified in [`src/graphql.ts`](../src/graphql.ts).
 
 Leave all other repository, organization, and account permissions as **No access**.
 
-> **Note on Workflows (`actions/workflows`)**: Granting `Workflows: Read and write` is intentionally deferred for now. Revisit workflow-file update permissions later together with GitHub-side controls (such as repository rulesets, branch protections, and `CODEOWNERS`).
+> **Note on Workflows**: Do not grant [Workflows](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-workflows) (`Read and write`) for now. This permission lets the App change files in `.github/workflows`. Decide on workflow-file updates later, together with GitHub-side controls such as repository rulesets, branch protections, and `CODEOWNERS`.
 
-Click **Create GitHub App**.
+## 3. Get the App ID, generate a private key, and install the App
 
-## 3. Retrieve App ID, Generate Private Key, and Install on Target Accounts
+| Step                   | Where                                                                        | What to do                                                                                                                                                                                                                       | Official guide                                                                                                                                                                 |
+| ---------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Get the App ID         | **Developer settings → GitHub Apps → Edit** (your App) → **General**         | Copy the numeric **App ID**. This is the value of `GH_APP_ID`.                                                                                                                                                                   | [Registering a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)                                             |
+| Generate a private key | **Developer settings → GitHub Apps → Edit** (your App) → private key section | Create a new private key. GitHub downloads a `.pem` file in PKCS#1 format (`-----BEGIN RSA PRIVATE KEY-----`). This file is the value of `GH_APP_PRIVATE_KEY`. `auth-proxy` also accepts PKCS#8 (`-----BEGIN PRIVATE KEY-----`). | [Generating private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps#generating-private-keys) |
+| Install the App        | **Developer settings → GitHub Apps → Edit** (your App) → **Install App**     | Click **Install** next to each allowed owner, such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles` (these match the allowed owners `totto2727` and `totto2727-*`).                                                     | [Installing your own GitHub App](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app#installing-your-own-github-app)                              |
 
-1. **Confirm App ID**: On the App's **General** page, copy the numeric **App ID**. You will register this value as the `GH_APP_ID` environment variable.
-2. **Generate a Private Key (PEM)**: Scroll to **Private keys** and click **Generate a private key**. GitHub downloads a `.pem` file (PKCS#1 `-----BEGIN RSA PRIVATE KEY-----` format). `auth-proxy` accepts both PKCS#1 (`BEGIN RSA PRIVATE KEY`) and PKCS#8 (`BEGIN PRIVATE KEY`) formats directly.
-3. **Install the App on target accounts/organizations**:
-   - Open **Install App** from the left sidebar.
-   - Install the App on each allowed owner account or organization, such as `totto2727`, `totto2727-org`, and `totto2727-dotfiles` (matching the allowed owners `totto2727` and `totto2727-*`).
-   - **Do not register `installation_id`**: `auth-proxy` dynamically resolves `owner -> installation_id` via `GET /app/installations` and caches the mapping per owner, so no manual `installation_id` configuration is needed.
+The **Developer settings → GitHub Apps** page is [github.com/organizations/totto2727-org/settings/apps](https://github.com/organizations/totto2727-org/settings/apps) for an organization-owned App, or [github.com/settings/apps](https://github.com/settings/apps) for a personally owned App.
 
-## 4. Create `GH_READ_ALL_TOKEN` for `totto2727-ai`
+Private keys do not expire. GitHub keeps only the public part of the key, so store the downloaded file safely until you register it. See [Storing private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps#storing-private-keys).
 
-1. Sign in to GitHub as `totto2727-ai`.
-2. Open **Settings -> Developer settings -> Personal access tokens -> Fine-grained tokens -> Generate new token**.
-3. Configure the token:
-   - **Token name**: e.g. `auth-proxy-read-all`
-   - **Expiration**: Choose an appropriate expiration period and schedule rotation before expiry.
-   - **Repository access**: Select **All repositories**.
-   - **Repository permissions**: Grant **Read-only** access only (for example `Contents: Read-only`, `Metadata: Read-only`, `Pull requests: Read-only`, `Issues: Read-only`, and `Actions: Read-only` if CI log reads are needed). Do **not** grant any write permissions.
-4. Click **Generate token** and copy the generated token value for `GH_READ_ALL_TOKEN`.
+> **Do not register an installation ID.** `auth-proxy` resolves `owner -> installation_id` through [`GET /app/installations`](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app) and caches the result for each owner. See [`src/github-app.ts`](../src/github-app.ts).
 
-## 5. Register Variables and Secrets in the GitHub `production` Environment
+## 4. Create `GH_READ_ALL_TOKEN`
 
-> **Note**: GitHub Actions forbids secret names starting with `GITHUB_`, so `auth-proxy` uses the `GH_` prefix consistently. Because `GH_APP_ID` is not secret, register it as a plain environment **Variable** rather than a Secret.
+`auth-proxy` sends this token with every pure read request. Writes always use the GitHub App installation token. Give this token **read-only permissions only**: if the token could write, a leaked token could write directly, even though `auth-proxy` routes by request type.
 
-In `totto2727-org/auth-proxy` under **Settings -> Environments -> `production`**:
+### Token type
 
-- **Environment variables**:
-  - `GH_APP_ID`
-- **Environment secrets**:
-  - `GH_APP_PRIVATE_KEY`
-  - `GH_READ_ALL_TOKEN`
+| Type                                                                                                                                                                                          | Decision   | Reason                                                                                                                                                                                                                                             |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens) | **Use**    | You can set each permission to Read-only.                                                                                                                                                                                                          |
+| [Personal access token (classic)](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#personal-access-tokens-classic)         | Do not use | Reading private repositories requires the [`repo` scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps#available-scopes), which also grants write access to code. A classic token cannot be made read-only. |
 
-### Important: PEM Newline Handling for `GH_APP_PRIVATE_KEY`
+### Basic settings
 
-`auth-proxy` parses `GH_APP_PRIVATE_KEY` by splitting on actual newline characters (`\n`), **not** literal escaped `\n` sequences.
+Sign in to GitHub as `totto2727-ai` and open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new) (**Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**). Official guide: [Creating a fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token).
 
-- **GitHub Web UI**: Paste the full multi-line contents of the downloaded `.pem` file verbatim (including the `-----BEGIN RSA PRIVATE KEY-----` and `-----END RSA PRIVATE KEY-----` lines and real line breaks). Do not collapse it onto a single line with `\n`.
-- **GitHub CLI (`gh`)** (recommended to preserve newlines exactly):
+| Setting               | Value                                                                                      | Note                                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Account               | `totto2727-ai`                                                                             | Do not create this token with the owner's own account.                                                                                               |
+| **Token name**        | For example `auth-proxy-read-all`                                                          |                                                                                                                                                      |
+| **Resource owner**    | The organization whose private repositories must be readable (for example `totto2727-org`) | A fine-grained token can access resources of **one** user or organization only.                                                                      |
+| **Repository access** | **All repositories**                                                                       | Lets the token read every repository of the resource owner. Every fine-grained token also has read-only access to all public repositories on GitHub. |
+| **Expiration**        | Set an expiration date (within the maximum lifetime policy of the organization, if any)    | Create a new token before the old one expires and replace the `GH_READ_ALL_TOKEN` secret in the `production` environment.                            |
+
+> **Organization approval**: If the organization requires approval for fine-grained personal access tokens, the token stays pending until an organization administrator approves it. Until then, it can read public resources only, not private repositories.
+
+You can also open the form with the recommended values filled in (see [Pre-filling fine-grained personal access token details using URL parameters](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#pre-filling-fine-grained-personal-access-token-details-using-url-parameters)). Check every value on the form before you generate the token:
+
+```text
+https://github.com/settings/personal-access-tokens/new?name=auth-proxy-read-all&target_name=totto2727-org&metadata=read&contents=read&issues=read&pull_requests=read&actions=read&statuses=read
+```
+
+### Repository permissions
+
+Each permission name links to its endpoint list in [Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
+
+| Permission                                                                                                                                                                | Access               | Main use                                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Metadata](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-metadata)               | Read-only (required) | Basic repository information. Read-only is the only access level for this permission.                                                                             |
+| [Contents](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-contents)               | Read-only            | Git clone and fetch, and files, commits, branches, tags, compare, and releases.                                                                                   |
+| [Issues](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-issues)                   | Read-only            | Issues, comments, labels, and milestones.                                                                                                                         |
+| [Pull requests](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-pull-requests)     | Read-only            | Pull requests, diffs, and reviews.                                                                                                                                |
+| [Actions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-actions)                 | Read-only            | Workflow runs, jobs, logs, and artifacts.                                                                                                                         |
+| [Commit statuses](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-commit-statuses) | Read-only            | Commit statuses.                                                                                                                                                  |
+| [Discussions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#repository-permissions)                 | Read-only (optional) | Only if a repository uses Discussions. This permission has no REST endpoint list, so the link goes to the permission list for token URLs.                         |
+| [Deployments](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-deployments)         | Read-only (optional) | Only if agents need deployment history.                                                                                                                           |
+| [Environments](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-environments)       | Read-only (optional) | Only if agents need environment settings. It also lists environment secret names and reads environment variable values. The REST API never returns secret values. |
+
+> **No Checks permission**: Fine-grained tokens do not offer a Checks permission, and GitHub lists calling the Checks API as a [current limitation of fine-grained tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#fine-grained-personal-access-tokens-limitations). Check runs are therefore not readable through the REST Checks API with this token.
+
+### Permissions not to grant
+
+| Permission                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Reason                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| [Administration](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-administration)                                                                                                                                                                                                                                                                                                                                                                                       | Repository settings. Not needed to read code, issues, or pull requests.                              |
+| [Workflows](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-workflows)                                                                                                                                                                                                                                                                                                                                                                                                 | Write-only permission for files in `.github/workflows`. Contents already allows reading those files. |
+| [Secrets](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-secrets) / [Variables](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-variables)                                                                                                                                                                                                                                     | Management of GitHub Actions secrets and variables. Agents must not see them.                        |
+| [Webhooks](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-webhooks)                                                                                                                                                                                                                                                                                                                                                                                                   | Webhook settings. Not needed.                                                                        |
+| [Code scanning alerts](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-code-scanning-alerts) / [Dependabot alerts](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-dependabot-alerts) / [Secret scanning alerts](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-secret-scanning-alerts) | They contain vulnerability and leaked-secret information. Decide case by case if agents need them.   |
+| Codespaces permissions, [Pages](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-pages), [Custom properties](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-custom-properties), and all other permissions not listed above                                                                                                                                                      | No use case.                                                                                         |
+
+### Organization and account permissions
+
+| Scope                                                                                                                                              | Permission                                                                                                                                                    | Access               | Main use                                                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Organization                                                                                                                                       | [Members](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#organization-permissions-for-members)   | Read-only (optional) | Organization members and teams (for example, to check reviewers).                                                                                            |
+| Organization                                                                                                                                       | [Projects](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#organization-permissions-for-projects) | Read-only (optional) | Only if agents need organization Projects.                                                                                                                   |
+| Organization                                                                                                                                       | All others                                                                                                                                                    | No access            |                                                                                                                                                              |
+| [Account](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#account-permissions) | All                                                                                                                                                           | No access            | Agents have no use for the profile, email addresses, or gists of `totto2727-ai`. Account permissions apply only when the resource owner is your own account. |
+
+### Reading more than one owner
+
+`auth-proxy` currently uses **one** `GH_READ_ALL_TOKEN`. Because a fine-grained token covers only one resource owner, this token can read public repositories and the private repositories of its resource owner only. Private repositories of `totto2727` or of other `totto2727-*` organizations are not readable with it. Reading them requires a change to `auth-proxy`, for example one read token per owner, or read access through the GitHub App installation token.
+
+Click **Generate token** and copy the token value. This is the value of `GH_READ_ALL_TOKEN`.
+
+## 5. Register the values in the `production` environment
+
+Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/totto2727-org/auth-proxy/settings/environments](https://github.com/totto2727-org/auth-proxy/settings/environments) → **production**. Official guides: [Managing environments for deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [Creating secrets for an environment](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment).
+
+| Name                 | Kind                 | Value                                                                                                    |
+| -------------------- | -------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GH_APP_ID`          | Environment variable | App ID from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)                           |
+| `GH_APP_PRIVATE_KEY` | Environment secret   | Full contents of the `.pem` file from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
+| `GH_READ_ALL_TOKEN`  | Environment secret   | Fine-grained token from [§4](#4-create-gh_read_all_token)                                                |
+
+> **Naming**: GitHub does not allow [secret](https://docs.github.com/en/actions/reference/security/secrets#naming-your-secrets) or [variable](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#naming-conventions-for-configuration-variables) names that start with `GITHUB_`, so `auth-proxy` uses the `GH_` prefix. `GH_APP_ID` is not secret, so register it as a Variable, not a Secret.
+
+### PEM newline handling for `GH_APP_PRIVATE_KEY`
+
+`auth-proxy` splits `GH_APP_PRIVATE_KEY` on real newline characters, **not** on literal `\n` sequences.
+
+- **GitHub web UI**: Paste the full contents of the `.pem` file as they are, including the `-----BEGIN RSA PRIVATE KEY-----` and `-----END RSA PRIVATE KEY-----` lines and the real line breaks. Do not put the key on one line with `\n`.
+- **GitHub CLI** ([`gh variable set`](https://cli.github.com/manual/gh_variable_set) and [`gh secret set`](https://cli.github.com/manual/gh_secret_set)) keeps the newlines exactly and is recommended:
 
 ```sh
 gh variable set GH_APP_ID --repo totto2727-org/auth-proxy --env production
@@ -76,4 +159,4 @@ gh secret set GH_APP_PRIVATE_KEY --repo totto2727-org/auth-proxy --env productio
 gh secret set GH_READ_ALL_TOKEN --repo totto2727-org/auth-proxy --env production
 ```
 
-After registering all required `production` environment variables and secrets (see [README.md](../README.md#deployment-github-actions--alchemy)), trigger the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` via Alchemy.
+The other `production` variables and secrets (Cloudflare and API tokens) are listed in [README.md](../README.md#deployment-github-actions--alchemy). After you register all of them, run the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` with Alchemy.

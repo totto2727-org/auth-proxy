@@ -27,21 +27,19 @@ Worker name: `auth-proxy` (`GH_APP_ID` bound as `plain_text`, 6 Worker Secrets b
 
 `.github/workflows/deploy.yml` runs `vp run deploy` (`ALCHEMY_STAGE=production alchemy deploy --stage production --yes --no-input`) on pushes to `main` (or via `workflow_dispatch`), using Alchemy's encrypted Cloudflare state store (`Cloudflare.state()`).
 
-Configure the GitHub `production` environment (`Settings -> Environments -> production`):
+Configure the GitHub `production` environment ([`Settings -> Environments -> production`](https://github.com/totto2727-org/auth-proxy/settings/environments)). The GitHub credentials (`GH_*`) are explained in [docs/github-credentials.md](docs/github-credentials.md), which also lists the required permissions:
 
-| Name                           | Kind       | Purpose                                                             |
-| ------------------------------ | ---------- | ------------------------------------------------------------------- |
-| `CLOUDFLARE_ACCOUNT_ID`        | `Variable` | Target Cloudflare account ID for Alchemy deployment and state store |
-| `GH_APP_ID`                    | `Variable` | Numeric GitHub App ID for minting installation tokens               |
-| `CLOUDFLARE_API_TOKEN`         | `Secret`   | Cloudflare API token with Workers and Alchemy state permissions     |
-| `GH_APP_PRIVATE_KEY`           | `Secret`   | Multi-line PEM private key for signing GitHub App JWTs              |
-| `GH_READ_ALL_TOKEN`            | `Secret`   | Read-only fine-grained PAT fallback for pure read GitHub requests   |
-| `CLOUDFLARE_BROWSER_RUN_TOKEN` | `Secret`   | Scoped Bearer token for Cloudflare Browser Run API                  |
-| `CONTEXT7_API_KEY`             | `Secret`   | Scoped Bearer token for Context7 API / MCP                          |
-| `MONID_API_KEY`                | `Secret`   | Scoped Bearer token for Monid API (`api.monid.ai`)                  |
-| `PROJEKTOR_API_TOKEN`          | `Secret`   | Scoped Bearer token for Projektor API                               |
-
-For step-by-step instructions on creating and registering the GitHub App and `GH_READ_ALL_TOKEN`, see [docs/github-credentials.md](docs/github-credentials.md).
+| Name                           | Kind       | Purpose                                                                                                                          |
+| ------------------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID`        | `Variable` | Target Cloudflare account ID for Alchemy deployment and state store                                                              |
+| `GH_APP_ID`                    | `Variable` | GitHub App ID ([how to get it](docs/github-credentials.md#3-get-the-app-id-generate-a-private-key-and-install-the-app))          |
+| `CLOUDFLARE_API_TOKEN`         | `Secret`   | Cloudflare API token with Workers and Alchemy state permissions                                                                  |
+| `GH_APP_PRIVATE_KEY`           | `Secret`   | GitHub App private key ([how to get it](docs/github-credentials.md#3-get-the-app-id-generate-a-private-key-and-install-the-app)) |
+| `GH_READ_ALL_TOKEN`            | `Secret`   | Read-only fine-grained token ([how to create it](docs/github-credentials.md#4-create-gh_read_all_token))                         |
+| `CLOUDFLARE_BROWSER_RUN_TOKEN` | `Secret`   | Scoped Bearer token for Cloudflare Browser Run API                                                                               |
+| `CONTEXT7_API_KEY`             | `Secret`   | Scoped Bearer token for Context7 API / MCP                                                                                       |
+| `MONID_API_KEY`                | `Secret`   | Scoped Bearer token for Monid API (`api.monid.ai`)                                                                               |
+| `PROJEKTOR_API_TOKEN`          | `Secret`   | Scoped Bearer token for Projektor API                                                                                            |
 
 ## Verification
 
