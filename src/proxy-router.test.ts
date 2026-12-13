@@ -5,6 +5,7 @@ import { Data, Effect, Option, Ref } from 'effect'
 import {
   expectedBasic,
   invokeWebHandler,
+  makeCloudflareBrowserGatewayTestRuntime,
   makeCloudflareBrowserTestHandler,
   makeContext7TestHandler,
   makeGitHubTestHandler,
@@ -98,7 +99,10 @@ describe('single-token workers', () => {
         const okResponses = yield* Effect.all([
           invokeWebHandler(
             cloudflareBrowser.handler,
-            makeAuthedRequest('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content', 'POST'),
+            makeAuthedRequest(
+              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/content',
+              'POST',
+            ),
           ),
           invokeWebHandler(context7.handler, makeAuthedRequest('https://context7.com/api/v1/search', 'GET')),
           invokeWebHandler(context7.handler, makeAuthedRequest('https://mcp.context7.com/mcp', 'POST')),
@@ -110,8 +114,16 @@ describe('single-token workers', () => {
           invokeWebHandler(projektor.handler, new Request('https://auth-proxy-projektor.internal/_health')),
         ])
         const rejectedResponses = yield* Effect.all([
-          invokeWebHandler(cloudflareBrowser.handler, new Request('https://api.cloudflare.com/client/v4/zones')),
-          invokeWebHandler(cloudflareBrowser.handler, new Request('https://context7.com/api/v1/search')),
+          invokeWebHandler(
+            cloudflareBrowser.handler,
+            new Request('https://browser-api.totto2727.dev/client/v4/user/tokens/verify'),
+          ),
+          invokeWebHandler(
+            cloudflareBrowser.handler,
+            new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/markdown', {
+              method: 'POST',
+            }),
+          ),
           invokeWebHandler(cloudflareBrowser.handler, new Request('https://github.com/totto2727-org/auth-proxy')),
           invokeWebHandler(context7.handler, new Request('https://api.monid.ai/v1/monitors')),
           invokeWebHandler(
@@ -401,6 +413,73 @@ describe('auth-proxy-github health and host isolation', () => {
           expect([githubGet.status, health.status]).toStrictEqual([httpStatusOk, httpStatusOk])
           expect(rejectedStatuses).toStrictEqual(rejectedHosts.map(() => httpStatusForbidden))
           expect(forwarded[firstIndex]?.authorization).toBe(expectedBasic('ghp_public_readonly_token'))
+        }),
+      ),
+  )
+})
+
+const makeBrowserMarkdownRequest = (): Request =>
+  new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown?cacheTTL=60', {
+    body: '{"url":"https://example.com"}',
+    headers: { authorization: 'Bearer dummy-client-token', 'content-type': 'application/json' },
+    method: 'POST',
+  })
+
+describe('auth-proxy-cloudflare-browser worker', () => {
+  it.effect(
+    'forwards authenticated browser-api.totto2727.dev requests directly to api.cloudflare.com without calling next() and rejects unauthenticated or non-browser paths',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { captured, runtime } = yield* makeCloudflareBrowserGatewayTestRuntime()
+          const nextCalls: string[] = []
+          const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
+            nextCalls.push(forwarded.url)
+            const response = await Promise.resolve(new Response('unexpected-next', { status: httpStatusForbidden }))
+            return response
+          }
+
+          const directFetchRes = yield* invokeWebHandler(runtime.handleFetch, makeBrowserMarkdownRequest())
+          const unauthGatewayRes = yield* invokeGateway({
+            context: makeGatewayContext(async () => {
+              const none = await Promise.resolve(Option.getOrNull(Option.none()))
+              return none
+            }),
+            next: trackingNext,
+            request: makeBrowserMarkdownRequest(),
+            runtime,
+          })
+          const blockedPathRes = yield* invokeGateway({
+            context: makeGatewayContext(),
+            next: trackingNext,
+            request: new Request('https://browser-api.totto2727.dev/client/v4/user/tokens/verify', { method: 'GET' }),
+            runtime,
+          })
+          const allowedRes = yield* invokeGateway({
+            context: makeGatewayContext(),
+            next: trackingNext,
+            request: makeBrowserMarkdownRequest(),
+            runtime,
+          })
+          const responseText = yield* readResponseText(allowedRes)
+          const forwarded = yield* Ref.get(captured)
+
+          expect([
+            directFetchRes.status,
+            unauthGatewayRes.status,
+            blockedPathRes.status,
+            allowedRes.status,
+          ]).toStrictEqual([httpStatusForbidden, httpStatusForbidden, httpStatusForbidden, httpStatusOk])
+          expect(nextCalls).toHaveLength(zeroCalls)
+          expect(forwarded).toStrictEqual([
+            {
+              authorization: 'Bearer cf-browser-token',
+              bodyText: '{"url":"https://example.com"}',
+              method: 'POST',
+              url: 'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/markdown?cacheTTL=60',
+            },
+          ])
+          expect(responseText).toBe('cloudflare-upstream-ok')
         }),
       ),
   )

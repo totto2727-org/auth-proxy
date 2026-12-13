@@ -59,9 +59,9 @@ const LegacyProxyRouterLive: Layer.Layer<LegacyProxyRouter> = Layer.effect(
     const projektorHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(projektorRoutes))
 
     return yield* makeHostProxyRouter<LegacyProxyRouteServices>({
-      'api.cloudflare.com': cloudflareHandler,
       'api.github.com': githubApiHandler,
       'api.monid.ai': monidHandler,
+      'browser-api.totto2727.dev': cloudflareHandler,
       'context7.com': context7Handler,
       'fatedb-api.totto2727.dev': fatedbHandler,
       'github.com': githubWebHandler,

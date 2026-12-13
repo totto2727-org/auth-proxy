@@ -1,32 +1,76 @@
-import { Effect, Layer } from 'effect'
-import { HttpRouter } from 'effect/http'
+import { Context, Effect, Layer, Option, Redacted } from 'effect'
+import { FetchHttpClient, Headers, HttpEffect, HttpRouter, HttpServerRequest } from 'effect/http'
+import type { HttpClient } from 'effect/http'
 
-import { injectBearerToken } from '#src/api-token-proxy.ts'
-import { configProviderLayerFromCloudflareBrowserEnv } from '#src/config.ts'
+import { configProviderLayerFromCloudflareBrowserEnv, secretConfig } from '#src/config.ts'
 import type { CloudflareBrowserConfigEnv } from '#src/config.ts'
+import { GatewayAuth, GatewayAuthDeny } from '#src/gateway-auth.ts'
+import { createGatewayRuntime } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
-import { makeHostProxyRouter } from '#src/router.ts'
-import { createSingleTokenProxyRuntime, SingleTokenProxyRouter } from '#src/single-token-runtime.ts'
-import type { UpstreamTransport } from '#src/upstream.ts'
+import { makeDomainProxyError, resolveTargetUrl } from '#src/proxy.ts'
+import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
+import type { HostProxyRouterShape } from '#src/router.ts'
+import { forwardViaHttpClient } from '#src/upstream.ts'
+
+const cloudflareApiOrigin = 'https://api.cloudflare.com'
+
+export type CloudflareBrowserProxyRouteServices = GatewayAuth | HttpClient.HttpClient
 
 export const cloudflareBrowserRoutes = [
   HttpRouter.route(
     '*',
     '/client/v4/accounts/:accountId/browser-rendering/*',
-    injectBearerToken('CLOUDFLARE_BROWSER_RUN_TOKEN'),
+    Effect.gen(function* () {
+      const gatewayAuth = yield* GatewayAuth
+      yield* gatewayAuth.verifyAuthenticated
+      const token = yield* secretConfig('CLOUDFLARE_BROWSER_RUN_TOKEN')
+      const request = yield* HttpServerRequest.HttpServerRequest
+      const targetUrl = resolveTargetUrl(request)
+      if (Option.isNone(targetUrl)) {
+        return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
+      }
+      const upstreamUrl = new URL(`${targetUrl.value.pathname}${targetUrl.value.search}`, cloudflareApiOrigin)
+      const withoutAuth = Headers.remove(request.headers, 'authorization')
+      const withoutHost = Headers.remove(withoutAuth, 'host')
+      const headers = Headers.set(withoutHost, 'authorization', `Bearer ${Redacted.value(token)}`)
+      return yield* forwardViaHttpClient({
+        headers,
+        request,
+        targetUrl: upstreamUrl,
+      })
+    }),
   ),
 ]
 
-export const CloudflareBrowserProxyRouterLive: Layer.Layer<SingleTokenProxyRouter> = Layer.effect(
-  SingleTokenProxyRouter,
+export class CloudflareBrowserProxyRouter extends Context.Service<
+  CloudflareBrowserProxyRouter,
+  HostProxyRouterShape<CloudflareBrowserProxyRouteServices>
+>()('auth-proxy/CloudflareBrowserProxyRouter') {}
+
+export const CloudflareBrowserProxyRouterLive: Layer.Layer<CloudflareBrowserProxyRouter> = Layer.effect(
+  CloudflareBrowserProxyRouter,
   Effect.gen(function* () {
     const cloudflareHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(cloudflareBrowserRoutes))
 
-    return yield* makeHostProxyRouter<UpstreamTransport>({
-      'api.cloudflare.com': cloudflareHandler,
+    return yield* makeHostProxyRouter<CloudflareBrowserProxyRouteServices>({
+      'browser-api.totto2727.dev': cloudflareHandler,
     })
   }),
 )
 
-export const createCloudflareBrowserProxyRuntime = (env: CloudflareBrowserConfigEnv): AuthProxyRuntime =>
-  createSingleTokenProxyRuntime(CloudflareBrowserProxyRouterLive, configProviderLayerFromCloudflareBrowserEnv(env))
+export const dispatchCloudflareBrowserProxyRequest = dispatchWithRouter(CloudflareBrowserProxyRouter)
+
+export const createCloudflareBrowserProxyRuntime = (env: CloudflareBrowserConfigEnv): AuthProxyRuntime => {
+  const appLayer = CloudflareBrowserProxyRouterLive.pipe(
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
+    Layer.provideMerge(GatewayAuthDeny),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient for direct api.cloudflare.com egress.
+    Layer.provideMerge(FetchHttpClient.layer),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
+    Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Cloudflare Browser Worker env ConfigProvider.
+    Layer.provideMerge(configProviderLayerFromCloudflareBrowserEnv(env)),
+  )
+
+  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, appLayer))
+}

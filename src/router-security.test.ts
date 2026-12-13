@@ -31,11 +31,11 @@ describe('http router security hardening', () => {
         ]
         const blockedCloudflareRequests = [
           // Semicolon path delimiter smuggling (FindMyWay.strictConfig disables useSemicolonDelimiter)
-          new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
+          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
             method: 'GET',
           }),
           // Strict segment boundaries (previously vulnerable to includes)
-          new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
+          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
             method: 'GET',
           }),
         ]
