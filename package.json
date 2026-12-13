@@ -9,6 +9,10 @@
     "url": "git+https://github.com/totto2727-org/auth-proxy.git"
   },
   "type": "module",
+  "imports": {
+    "#src/*": "./src/*",
+    "#tests/*": "./tests/*"
+  },
   "dependencies": {
     "@alchemy.run/cloudflare": "^2.0.0-beta.88",
     "alchemy": "^2.0.0-beta.88",

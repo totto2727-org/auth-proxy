@@ -21,7 +21,7 @@ const createAuthProxyWorker = Effect.gen(function* () {
   const cloudflareBrowserRunToken = yield* bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN')
   const context7ApiKey = yield* bindWorkerSecret('CONTEXT7_API_KEY')
   const ghAppPrivateKey = yield* bindWorkerSecret('GH_APP_PRIVATE_KEY')
-  const ghReadAllToken = yield* bindWorkerSecret('GH_READ_ALL_TOKEN')
+  const ghPublicReadonlyToken = yield* bindWorkerSecret('GH_PUBLIC_READONLY_TOKEN')
   const monidApiKey = yield* bindWorkerSecret('MONID_API_KEY')
   const projektorApiToken = yield* bindWorkerSecret('PROJEKTOR_API_TOKEN')
   const fatedb = Cloudflare.Worker.lookup({ name: 'fatedb' })
@@ -34,7 +34,7 @@ const createAuthProxyWorker = Effect.gen(function* () {
       FATEDB: Cloudflare.WorkerEntrypoint(fatedb, 'InternalProxyEntrypoint'),
       GH_APP_ID: ghAppId,
       GH_APP_PRIVATE_KEY: ghAppPrivateKey,
-      GH_READ_ALL_TOKEN: ghReadAllToken,
+      GH_PUBLIC_READONLY_TOKEN: ghPublicReadonlyToken,
       MONID_API_KEY: monidApiKey,
       PROJEKTOR_API_TOKEN: projektorApiToken,
     },

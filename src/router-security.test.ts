@@ -19,7 +19,7 @@ const longRepoNameLength = 100
 const testEnv: WorkerConfigEnv = {
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
   CONTEXT7_API_KEY: 'ctx7-token',
-  GH_READ_ALL_TOKEN: 'ghp_read_all_token',
+  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
   MONID_API_KEY: 'monid-token',
   PROJEKTOR_API_TOKEN: 'projektor-token',
 }
