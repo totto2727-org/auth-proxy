@@ -106,7 +106,7 @@ const resolveGraphQLMutationOwner = (
       Match.tagsExhaustive({
         NodeId: ({ nodeId }) =>
           Effect.gen(function* () {
-            const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
+            const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
             return yield* resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl)
           }),
         Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
@@ -127,14 +127,14 @@ const resolveGraphQLMutationOwner = (
     return resolvedOwner.value
   })
 
-const readAllToken: Effect.Effect<Redacted.Redacted, Config.ConfigError> = Effect.gen(function* () {
-  return yield* secretConfig('GH_READ_ALL_TOKEN')
+const publicReadonlyToken: Effect.Effect<Redacted.Redacted, Config.ConfigError> = Effect.gen(function* () {
+  return yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
 })
 
 /*
  * Reads use the GitHub App installation token when the owner is allowed and has the App installed, so private
  * repositories of every allowed owner are readable. Other owners (external or without an installation) use
- * `GH_READ_ALL_TOKEN`. The proxy does not retry with the other token when the upstream returns 403 or 404.
+ * `GH_PUBLIC_READONLY_TOKEN`. The proxy does not retry with the other token when the upstream returns 403 or 404.
  */
 const selectReadTokenForOwner = (
   owner: string,
@@ -146,11 +146,11 @@ const selectReadTokenForOwner = (
   Effect.gen(function* () {
     const appTokenProvider = yield* GitHubAppTokenProvider
     const appToken = yield* appTokenProvider.findInstallationTokenForOwner(owner)
-    return Option.isSome(appToken) ? appToken.value : yield* readAllToken
+    return Option.isSome(appToken) ? appToken.value : yield* publicReadonlyToken
   })
 
 const forwardGitRead = Effect.gen(function* () {
-  const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
+  const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
     headerValue: basicAuthHeader(readToken),
@@ -194,7 +194,7 @@ const forwardGitReceivePack = (
   })
 
 const forwardRestRead = Effect.gen(function* () {
-  const readToken = yield* secretConfig('GH_READ_ALL_TOKEN')
+  const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
     headerValue: bearerAuthHeader(readToken),
@@ -221,13 +221,13 @@ const selectGraphQLReadToken = (
     const hint = yield* extractGraphQLTargetHint(bodyBytes)
     /*
      * Only an owner named in the variables selects the App token. A node ID is not resolved for reads: the resolver
-     * uses `GH_READ_ALL_TOKEN`, which cannot see the private nodes that would need the App token.
+     * uses `GH_PUBLIC_READONLY_TOKEN`, which cannot see the private nodes that would need the App token.
      */
     return yield* Match.value(hint).pipe(
       Match.tagsExhaustive({
-        NodeId: () => readAllToken,
+        NodeId: () => publicReadonlyToken,
         Owner: ({ owner }) => selectReadTokenForOwner(owner),
-        Unknown: () => readAllToken,
+        Unknown: () => publicReadonlyToken,
       }),
     )
   })

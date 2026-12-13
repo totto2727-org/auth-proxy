@@ -2,28 +2,28 @@
 
 This guide explains how to create and register the GitHub credentials that `auth-proxy` needs.
 
-| Name                 | Kind     | Used for                                                                                                                                                                                                                                                             | How to get the value                                                                       |
-| -------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `GH_APP_ID`          | Variable | Signing GitHub App JWTs to mint short-lived installation tokens for writes to allowed owners (`totto2727`, `totto2727-*` by default) and for reads from allowed owners that have the App installed                                                                   | [§3. Get the App ID](#3-get-the-app-id-generate-a-private-key-and-install-the-app)         |
-| `GH_APP_PRIVATE_KEY` | Secret   | Same as `GH_APP_ID` (the PEM key signs the JWT)                                                                                                                                                                                                                      | [§3. Generate a private key](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
-| `GH_READ_ALL_TOKEN`  | Secret   | Public read-only token for reads that the App cannot serve: external public repositories, owners without an App installation (public only), and requests whose owner is unknown. It also resolves the owner of a public GraphQL node ID before a mutation is allowed | [§4. Create `GH_READ_ALL_TOKEN`](#4-create-gh_read_all_token)                              |
+| Name                       | Kind     | Used for                                                                                                                                                                                                                                                             | How to get the value                                                                       |
+| -------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `GH_APP_ID`                | Variable | Signing GitHub App JWTs to mint short-lived installation tokens for writes to allowed owners (`totto2727`, `totto2727-*` by default) and for reads from allowed owners that have the App installed                                                                   | [§3. Get the App ID](#3-get-the-app-id-generate-a-private-key-and-install-the-app)         |
+| `GH_APP_PRIVATE_KEY`       | Secret   | Same as `GH_APP_ID` (the PEM key signs the JWT)                                                                                                                                                                                                                      | [§3. Generate a private key](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
+| `GH_PUBLIC_READONLY_TOKEN` | Secret   | Public read-only token for reads that the App cannot serve: external public repositories, owners without an App installation (public only), and requests whose owner is unknown. It also resolves the owner of a public GraphQL node ID before a mutation is allowed | [§4. Create `GH_PUBLIC_READONLY_TOKEN`](#4-create-gh_public_readonly_token)                |
 
 The routing that selects the token is in [`src/github-proxy.ts`](../src/github-proxy.ts). Register all three values as described in [§5](#5-register-the-values-in-the-production-environment).
 
 ### Which token each request uses
 
-Private repositories of allowed owners are read with the GitHub App installation token, not with `GH_READ_ALL_TOKEN`. `GH_READ_ALL_TOKEN` is scoped to public repositories (read-only), so reading private repositories requires installing the GitHub App on the allowed owner. "Installed" means that the App has an installation on the owner, as returned by [`GET /app/installations`](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app).
+Private repositories of allowed owners are read with the GitHub App installation token, not with `GH_PUBLIC_READONLY_TOKEN`. `GH_PUBLIC_READONLY_TOKEN` is scoped to public repositories (read-only), so reading private repositories requires installing the GitHub App on the allowed owner. "Installed" means that the App has an installation on the owner, as returned by [`GET /app/installations`](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app).
 
-| Request                                                                                                                                                                             | Allowed owner, App installed | Allowed owner, App not installed | External owner      |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- | -------------------------------- | ------------------- |
-| Git fetch on `github.com` (`/{owner}/{repo}/info/refs?service=git-upload-pack` and `/{owner}/{repo}/git-upload-pack`)                                                               | App token                    | `GH_READ_ALL_TOKEN`              | `GH_READ_ALL_TOKEN` |
-| REST `GET`/`HEAD` on `/repos/{owner}/{repo}` and `/repos/{owner}/{repo}/*` (`api.github.com` and `uploads.github.com`), and on `/orgs/{org}` and `/orgs/{org}/*` (`api.github.com`) | App token                    | `GH_READ_ALL_TOKEN`              | `GH_READ_ALL_TOKEN` |
-| GraphQL query whose variables name the owner (`owner`, `repositoryOwner`, `organization`, `org`, `login`, or the owner part of `nameWithOwner`, `repositoryNameWithOwner`, `repo`)  | App token                    | `GH_READ_ALL_TOKEN`              | `GH_READ_ALL_TOKEN` |
-| Git push, REST `POST`/`PUT`/`PATCH`/`DELETE` on `/repos/{owner}/{repo}/*` and `/orgs/{org}/*`, and GraphQL mutations                                                                | App token                    | Blocked (`403`)                  | Blocked (`403`)     |
+| Request                                                                                                                                                                             | Allowed owner, App installed | Allowed owner, App not installed | External owner             |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- | -------------------------------- | -------------------------- |
+| Git fetch on `github.com` (`/{owner}/{repo}/info/refs?service=git-upload-pack` and `/{owner}/{repo}/git-upload-pack`)                                                               | App token                    | `GH_PUBLIC_READONLY_TOKEN`       | `GH_PUBLIC_READONLY_TOKEN` |
+| REST `GET`/`HEAD` on `/repos/{owner}/{repo}` and `/repos/{owner}/{repo}/*` (`api.github.com` and `uploads.github.com`), and on `/orgs/{org}` and `/orgs/{org}/*` (`api.github.com`) | App token                    | `GH_PUBLIC_READONLY_TOKEN`       | `GH_PUBLIC_READONLY_TOKEN` |
+| GraphQL query whose variables name the owner (`owner`, `repositoryOwner`, `organization`, `org`, `login`, or the owner part of `nameWithOwner`, `repositoryNameWithOwner`, `repo`)  | App token                    | `GH_PUBLIC_READONLY_TOKEN`       | `GH_PUBLIC_READONLY_TOKEN` |
+| Git push, REST `POST`/`PUT`/`PATCH`/`DELETE` on `/repos/{owner}/{repo}/*` and `/orgs/{org}/*`, and GraphQL mutations                                                                | App token                    | Blocked (`403`)                  | Blocked (`403`)            |
 
-Reads without an owner in the path or in the GraphQL variables always use `GH_READ_ALL_TOKEN` (public read-only). Examples are `GET /user`, `GET /search/*`, other `GET` requests on `github.com`, and GraphQL queries that use only a node ID. `auth-proxy` does not retry a read with the other token when GitHub returns `403` or `404`.
+Reads without an owner in the path or in the GraphQL variables always use `GH_PUBLIC_READONLY_TOKEN` (public read-only). Examples are `GET /user`, `GET /search/*`, other `GET` requests on `github.com`, and GraphQL queries that use only a node ID. `auth-proxy` does not retry a read with the other token when GitHub returns `403` or `404`.
 
-> **External owners stay on `GH_READ_ALL_TOKEN`**: An installation token accesses resources owned by the account where the App is installed ([Authenticating as a GitHub App installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation#about-authentication-as-a-github-app-installation)). GitHub documents implicit read access to public resources only for user access tokens ([Choosing permissions for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app#about-github-app-permissions)), so `auth-proxy` does not use an installation token for repositories of other owners.
+> **External owners stay on `GH_PUBLIC_READONLY_TOKEN`**: An installation token accesses resources owned by the account where the App is installed ([Authenticating as a GitHub App installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation#about-authentication-as-a-github-app-installation)). GitHub documents implicit read access to public resources only for user access tokens ([Choosing permissions for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app#about-github-app-permissions)), so `auth-proxy` does not use an installation token for repositories of other owners.
 
 ## 1. Create the GitHub App
 
@@ -79,7 +79,7 @@ Private keys do not expire. GitHub keeps only the public part of the key, so sto
 
 > **Do not register an installation ID.** `auth-proxy` resolves `owner -> installation_id` through [`GET /app/installations`](https://docs.github.com/en/rest/apps/apps#list-installations-for-the-authenticated-app) and caches the result for each owner. See [`src/github-app.ts`](../src/github-app.ts).
 
-## 4. Create `GH_READ_ALL_TOKEN`
+## 4. Create `GH_PUBLIC_READONLY_TOKEN`
 
 `auth-proxy` sends this token with read requests that the GitHub App cannot serve: external public repositories, owners without an App installation, and reads whose owner is unknown (see [Which token each request uses](#which-token-each-request-uses)). All private repositories are read with the GitHub App installation token ([§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)), and all writes use the GitHub App installation token.
 
@@ -103,33 +103,33 @@ Sign in to GitHub as `totto2727-ai` and open [github.com/settings/personal-acces
 You can also open the form with the token name pre-filled (see [Pre-filling fine-grained personal access token details using URL parameters](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#pre-filling-fine-grained-personal-access-token-details-using-url-parameters)). When `target_name` and permission parameters are omitted, the form defaults to the signed-in account (`totto2727-ai`), **Public repositories**, and **No access** for all permissions:
 
 ```text
-https://github.com/settings/personal-access-tokens/new?name=auth-proxy-read-all
+https://github.com/settings/personal-access-tokens/new?name=auth-proxy-public-readonly
 ```
 
 Check every field on the form before you generate the token:
 
-| Setting                                                 | Value                             | Note                                                                                                                                                                                                              |
-| ------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Account                                                 | `totto2727-ai`                    | Do not create this token with the owner's own account.                                                                                                                                                            |
-| **Token name**                                          | For example `auth-proxy-read-all` |                                                                                                                                                                                                                   |
-| **Resource owner**                                      | `totto2727-ai` (default)          | Do not select an organization. Because no organization is targeted, no organization approval is required.                                                                                                         |
-| **Expiration**                                          | Set an expiration date            | Create a new token before the old one expires and replace the `GH_READ_ALL_TOKEN` secret in the `production` environment.                                                                                         |
-| **Repository access**                                   | **Public repositories**           | Read-only access to all public repositories on GitHub. Do not select **All repositories** or **Only select repositories**.                                                                                        |
-| **Permissions** (Repository, Organization, and Account) | **No access** for all             | With **Resource owner** set to `totto2727-ai` and **Repository access** set to **Public repositories**, repository and organization permissions do not apply. Leave all **Account permissions** as **No access**. |
+| Setting                                                 | Value                                    | Note                                                                                                                                                                                                              |
+| ------------------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Account                                                 | `totto2727-ai`                           | Do not create this token with the owner's own account.                                                                                                                                                            |
+| **Token name**                                          | For example `auth-proxy-public-readonly` |                                                                                                                                                                                                                   |
+| **Resource owner**                                      | `totto2727-ai` (default)                 | Do not select an organization. Because no organization is targeted, no organization approval is required.                                                                                                         |
+| **Expiration**                                          | Set an expiration date                   | Create a new token before the old one expires and replace the `GH_PUBLIC_READONLY_TOKEN` secret in the `production` environment.                                                                                  |
+| **Repository access**                                   | **Public repositories**                  | Read-only access to all public repositories on GitHub. Do not select **All repositories** or **Only select repositories**.                                                                                        |
+| **Permissions** (Repository, Organization, and Account) | **No access** for all                    | With **Resource owner** set to `totto2727-ai` and **Repository access** set to **Public repositories**, repository and organization permissions do not apply. Leave all **Account permissions** as **No access**. |
 
-Click **Generate token** and copy the token value. This is the value of `GH_READ_ALL_TOKEN`.
+Click **Generate token** and copy the token value. This is the value of `GH_PUBLIC_READONLY_TOKEN`.
 
-> **Private repositories**: `GH_READ_ALL_TOKEN` cannot read private repositories. To read private repositories of `totto2727` or `totto2727-*` organizations, install the GitHub App on those owners with **All repositories** ([§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)).
+> **Private repositories**: `GH_PUBLIC_READONLY_TOKEN` cannot read private repositories. To read private repositories of `totto2727` or `totto2727-*` organizations, install the GitHub App on those owners with **All repositories** ([§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)).
 
 ## 5. Register the values in the `production` environment
 
 Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/totto2727-org/auth-proxy/settings/environments](https://github.com/totto2727-org/auth-proxy/settings/environments) → **production**. Official guides: [Managing environments for deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [Creating secrets for an environment](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment).
 
-| Name                 | Kind                 | Value                                                                                                    |
-| -------------------- | -------------------- | -------------------------------------------------------------------------------------------------------- |
-| `GH_APP_ID`          | Environment variable | App ID from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)                           |
-| `GH_APP_PRIVATE_KEY` | Environment secret   | Full contents of the `.pem` file from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
-| `GH_READ_ALL_TOKEN`  | Environment secret   | Public read-only fine-grained token from [§4](#4-create-gh_read_all_token)                               |
+| Name                       | Kind                 | Value                                                                                                    |
+| -------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GH_APP_ID`                | Environment variable | App ID from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app)                           |
+| `GH_APP_PRIVATE_KEY`       | Environment secret   | Full contents of the `.pem` file from [§3](#3-get-the-app-id-generate-a-private-key-and-install-the-app) |
+| `GH_PUBLIC_READONLY_TOKEN` | Environment secret   | Public read-only fine-grained token from [§4](#4-create-gh_public_readonly_token)                        |
 
 > **Naming**: GitHub does not allow [secret](https://docs.github.com/en/actions/reference/security/secrets#naming-your-secrets) or [variable](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#naming-conventions-for-configuration-variables) names that start with `GITHUB_`, so `auth-proxy` uses the `GH_` prefix. `GH_APP_ID` is not secret, so register it as a Variable, not a Secret.
 
@@ -143,7 +143,7 @@ Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/tot
 ```sh
 gh variable set GH_APP_ID --repo totto2727-org/auth-proxy --env production
 gh secret set GH_APP_PRIVATE_KEY --repo totto2727-org/auth-proxy --env production < path/to/your-app.private-key.pem
-gh secret set GH_READ_ALL_TOKEN --repo totto2727-org/auth-proxy --env production
+gh secret set GH_PUBLIC_READONLY_TOKEN --repo totto2727-org/auth-proxy --env production
 ```
 
 The other `production` variables and secrets (Cloudflare and API tokens) are listed in [README.md](../README.md#deployment-github-actions--alchemy). After you register all of them, run the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` with Alchemy.

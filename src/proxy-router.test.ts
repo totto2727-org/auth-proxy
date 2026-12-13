@@ -118,56 +118,58 @@ describe('api token proxies', () => {
 })
 
 describe('github git and rest proxy', () => {
-  it.effect('separates GitHub git-receive-pack (App) and git-upload-pack (READ ALL), blocking external push', () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { captured, handler } = yield* makeTestHandler()
+  it.effect(
+    'separates GitHub git-receive-pack (App) and git-upload-pack (public read-only), blocking external push',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { captured, handler } = yield* makeTestHandler()
 
-        const allowedRequests = [
-          new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-receive-pack'),
-          new Request('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack', {
-            body: 'pack-stream-payload',
-            method: 'POST',
-          }),
-          new Request('https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack'),
-          new Request('https://github.com/torvalds/linux.git/git-upload-pack', {
-            body: 'want-stream-payload',
-            method: 'POST',
-          }),
-        ]
+          const allowedRequests = [
+            new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-receive-pack'),
+            new Request('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack', {
+              body: 'pack-stream-payload',
+              method: 'POST',
+            }),
+            new Request('https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack'),
+            new Request('https://github.com/torvalds/linux.git/git-upload-pack', {
+              body: 'want-stream-payload',
+              method: 'POST',
+            }),
+          ]
 
-        const statuses = yield* Effect.forEach(allowedRequests, (request) =>
-          invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
-        )
-        const blockedExternalPush = yield* invokeWebHandler(
-          handler,
-          new Request('https://github.com/torvalds/linux.git/git-receive-pack', { body: 'evil', method: 'POST' }),
-        )
-        const blockedGithubWrite = yield* invokeWebHandler(
-          handler,
-          new Request('https://github.com/totto2727-org/auth-proxy/settings', { body: 'x', method: 'POST' }),
-        )
-        const forwarded = yield* Ref.get(captured)
+          const statuses = yield* Effect.forEach(allowedRequests, (request) =>
+            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+          )
+          const blockedExternalPush = yield* invokeWebHandler(
+            handler,
+            new Request('https://github.com/torvalds/linux.git/git-receive-pack', { body: 'evil', method: 'POST' }),
+          )
+          const blockedGithubWrite = yield* invokeWebHandler(
+            handler,
+            new Request('https://github.com/totto2727-org/auth-proxy/settings', { body: 'x', method: 'POST' }),
+          )
+          const forwarded = yield* Ref.get(captured)
 
-        expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk, httpStatusOk])
-        expect([blockedExternalPush.status, blockedGithubWrite.status]).toStrictEqual([
-          httpStatusForbidden,
-          httpStatusForbidden,
-        ])
-        expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-          expectedBasic('ghs_app_installation_token'),
-          expectedBasic('ghs_app_installation_token'),
-          expectedBasic('ghp_read_all_token'),
-          expectedBasic('ghp_read_all_token'),
-        ])
-        expect(forwarded.map((item) => item.bodyText)).toStrictEqual([
-          '',
-          'pack-stream-payload',
-          '',
-          'want-stream-payload',
-        ])
-      }),
-    ),
+          expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusOk, httpStatusOk])
+          expect([blockedExternalPush.status, blockedGithubWrite.status]).toStrictEqual([
+            httpStatusForbidden,
+            httpStatusForbidden,
+          ])
+          expect(forwarded.map((item) => item.authorization)).toStrictEqual([
+            expectedBasic('ghs_app_installation_token'),
+            expectedBasic('ghs_app_installation_token'),
+            expectedBasic('ghp_public_readonly_token'),
+            expectedBasic('ghp_public_readonly_token'),
+          ])
+          expect(forwarded.map((item) => item.bodyText)).toStrictEqual([
+            '',
+            'pack-stream-payload',
+            '',
+            'want-stream-payload',
+          ])
+        }),
+      ),
   )
 })
 
@@ -240,7 +242,7 @@ describe('github rest proxy', () => {
           httpStatusForbidden,
         ])
         expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-          'Bearer ghp_read_all_token',
+          'Bearer ghp_public_readonly_token',
           'Bearer ghs_app_installation_token',
           'Bearer ghs_app_installation_token',
           'Bearer ghs_app_installation_token',
@@ -252,7 +254,7 @@ describe('github rest proxy', () => {
 
 describe('github graphql routing', () => {
   it.effect(
-    'routes pure read queries to READ ALL, resolves mutation node owners via HttpClient, and blocks external mutations',
+    'routes pure read queries to public read-only token, resolves mutation node owners via HttpClient, and blocks external mutations',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -294,7 +296,7 @@ describe('github graphql routing', () => {
             httpStatusForbidden,
           ])
           expect(forwarded.map((item) => item.authorization)).toStrictEqual([
-            'Bearer ghp_read_all_token',
+            'Bearer ghp_public_readonly_token',
             'Bearer ghs_app_installation_token',
           ])
         }),
@@ -304,7 +306,7 @@ describe('github graphql routing', () => {
 
 describe('gateway middleware and health routing', () => {
   it.effect(
-    'injects GitHub READ ALL token on github.com GET, serves /_health, and fails closed for unmatched hosts',
+    'injects GitHub public read-only token on github.com GET, serves /_health, and fails closed for unmatched hosts',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -326,7 +328,7 @@ describe('gateway middleware and health routing', () => {
             httpStatusOk,
             httpStatusForbidden,
           ])
-          expect(forwarded[firstIndex]?.authorization).toBe(expectedBasic('ghp_read_all_token'))
+          expect(forwarded[firstIndex]?.authorization).toBe(expectedBasic('ghp_public_readonly_token'))
         }),
       ),
   )
