@@ -4,29 +4,55 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
-import { configProviderLayerFromApiTokenEnv, configProviderLayerFromGitHubEnv } from '#src/config.ts'
-import type { ApiTokenConfigEnv, GitHubConfigEnv } from '#src/config.ts'
+import {
+  configProviderLayerFromCloudflareBrowserEnv,
+  configProviderLayerFromContext7Env,
+  configProviderLayerFromGitHubEnv,
+  configProviderLayerFromMonidEnv,
+  configProviderLayerFromProjektorEnv,
+} from '#src/config.ts'
+import type {
+  CloudflareBrowserConfigEnv,
+  Context7ConfigEnv,
+  GitHubConfigEnv,
+  MonidConfigEnv,
+  ProjektorConfigEnv,
+} from '#src/config.ts'
 import { GitHubAppTokenProvider, GitHubAppTokenProviderStatic } from '#src/github-app.ts'
 import { isAllowedGitHubOwner } from '#src/github-owner.ts'
 import { httpStatusOk } from '#src/http-status.ts'
 import { AuthProxyPolicy, AuthProxyPolicyLive } from '#src/policy.ts'
 import { makeDomainProxyError } from '#src/proxy.ts'
 import { authProxyRouterConfig } from '#src/router.ts'
+import { dispatchSingleTokenProxyRequest } from '#src/single-token-runtime.ts'
+import type { SingleTokenProxyRouter } from '#src/single-token-runtime.ts'
 import { UpstreamTransport } from '#src/upstream.ts'
-import { ApiTokenProxyRouterLive, dispatchApiTokenProxyRequest } from '#src/workers/api-token-runtime.ts'
+import { CloudflareBrowserProxyRouterLive } from '#src/workers/cloudflare-browser-runtime.ts'
+import { Context7ProxyRouterLive } from '#src/workers/context7-runtime.ts'
 import { dispatchGitHubProxyRequest, GitHubProxyRouterLive } from '#src/workers/github-runtime.ts'
+import { MonidProxyRouterLive } from '#src/workers/monid-runtime.ts'
+import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 
-// Shared test harness for the split proxy router tests. It is imported only by `*.test.ts` files.
+// Shared test harness for the 6 split proxy Worker tests. It is imported only by `*.test.ts` files.
 const emptyBufferLength = 0
 
 export const githubTestEnv: GitHubConfigEnv = {
   GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
 }
 
-export const apiTokenTestEnv: ApiTokenConfigEnv = {
+export const cloudflareBrowserTestEnv: CloudflareBrowserConfigEnv = {
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
+}
+
+export const context7TestEnv: Context7ConfigEnv = {
   CONTEXT7_API_KEY: 'ctx7-token',
+}
+
+export const monidTestEnv: MonidConfigEnv = {
   MONID_API_KEY: 'monid-token',
+}
+
+export const projektorTestEnv: ProjektorConfigEnv = {
   PROJEKTOR_API_TOKEN: 'projektor-token',
 }
 
@@ -133,6 +159,25 @@ const makeCapturingTransportLayer = (captured: Ref.Ref<CapturedForward[]>): Laye
       }),
   })
 
+const makeSingleTokenTestHandler = (
+  routerLayer: Layer.Layer<SingleTokenProxyRouter>,
+  configProviderLayer: Layer.Layer<never>,
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const captured = yield* Ref.make<CapturedForward[]>([])
+    const testLayer = routerLayer.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
+      Layer.provideMerge(makeCapturingTransportLayer(captured)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
+      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides single-secret test env ConfigProvider.
+      Layer.provideMerge(configProviderLayer),
+    )
+    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchSingleTokenProxyRequest, testLayer)
+    yield* Effect.addFinalizer(() => runPromise(dispose))
+    return { captured, handler }
+  })
+
 export const makeGitHubTestHandler = (
   appTokenLayer: Layer.Layer<GitHubAppTokenProvider, never, AuthProxyPolicy> = GitHubAppTokenProviderStatic(
     appInstallationToken,
@@ -164,24 +209,32 @@ export const makeGitHubTestHandler = (
     return { captured, handler }
   })
 
-export const makeApiTokenTestHandler = (): Effect.Effect<
+export const makeCloudflareBrowserTestHandler = (): Effect.Effect<
   { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
   never,
   Scope.Scope
 > =>
-  Effect.gen(function* () {
-    const captured = yield* Ref.make<CapturedForward[]>([])
-    const testLayer = ApiTokenProxyRouterLive.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
-      Layer.provideMerge(makeCapturingTransportLayer(captured)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
-      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides API token test env ConfigProvider.
-      Layer.provideMerge(configProviderLayerFromApiTokenEnv(apiTokenTestEnv)),
-    )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchApiTokenProxyRequest, testLayer)
-    yield* Effect.addFinalizer(() => runPromise(dispose))
-    return { captured, handler }
-  })
+  makeSingleTokenTestHandler(
+    CloudflareBrowserProxyRouterLive,
+    configProviderLayerFromCloudflareBrowserEnv(cloudflareBrowserTestEnv),
+  )
+
+export const makeContext7TestHandler = (): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
+  never,
+  Scope.Scope
+> => makeSingleTokenTestHandler(Context7ProxyRouterLive, configProviderLayerFromContext7Env(context7TestEnv))
+
+export const makeMonidTestHandler = (): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
+  never,
+  Scope.Scope
+> => makeSingleTokenTestHandler(MonidProxyRouterLive, configProviderLayerFromMonidEnv(monidTestEnv))
+
+export const makeProjektorTestHandler = (): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler },
+  never,
+  Scope.Scope
+> => makeSingleTokenTestHandler(ProjektorProxyRouterLive, configProviderLayerFromProjektorEnv(projektorTestEnv))
 
 export const expectedBasic = (token: string): string => `Basic ${Base64.encode(`x-access-token:${token}`)}`

@@ -1,6 +1,6 @@
 # Service API Credentials Setup
 
-This guide explains the required permissions, excluded permissions, and issuance steps for the four service API tokens that the `auth-proxy-api-token` Worker injects as Bearer tokens.
+This guide explains the required permissions, excluded permissions, and issuance steps for the four service API tokens that each dedicated single-token `auth-proxy-*` Worker (`auth-proxy-cloudflare-browser`, `auth-proxy-context7`, `auth-proxy-monid`, `auth-proxy-projektor`) injects as a Bearer token.
 
 | Name                           | Kind   | Target hosts / paths                                               | Required permissions / scope                                                                                                        | How to get the value                                                                |
 | ------------------------------ | ------ | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -9,13 +9,13 @@ This guide explains the required permissions, excluded permissions, and issuance
 | `MONID_API_KEY`                | Secret | `api.monid.ai`                                                     | `Runs` (`create`, `get`, `list`, `update`), `Resources` (`read`, `create`, `update`, `delete`), `Wallet` (`read`), `Usage` (`read`) | [§3. Create `MONID_API_KEY`](#3-create-monid_api_key)                               |
 | `PROJEKTOR_API_TOKEN`          | Secret | `projektor-api.totto2727.dev`                                      | Workspace-scoped token with `["read", "write"]` (or `["read"]` for read-only); bounded by the issuing user's workspace role         | [§4. Create `PROJEKTOR_API_TOKEN`](#4-create-projektor_api_token)                   |
 
-The declarative Bearer-token routing for all four services is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts) and [`src/workers/api-token-runtime.ts`](../src/workers/api-token-runtime.ts). Register all four secrets as described in [§5](#5-register-the-secrets-in-the-production-environment).
+The shared Bearer-token injector is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts) and each service's dedicated route definition lives in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts), [`src/workers/context7-runtime.ts`](../src/workers/context7-runtime.ts), [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts), and [`src/workers/projektor-runtime.ts`](../src/workers/projektor-runtime.ts). Register all four secrets as described in [§5](#5-register-the-secrets-in-the-production-environment).
 
 ## 1. Create `CLOUDFLARE_BROWSER_RUN_TOKEN`
 
 Official guides: [Browser Run Quick Actions (REST API)](https://developers.cloudflare.com/browser-run/quick-actions/#rest-api) and [Create API token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/).
 
-`auth-proxy` only injects `CLOUDFLARE_BROWSER_RUN_TOKEN` on `api.cloudflare.com` requests matching `/client/v4/accounts/:accountId/browser-rendering/*` (`cloudflareBrowserRoutes` in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts)). Cloudflare renamed the product from **Browser Rendering** to **Browser Run**, while the REST API path remains `/client/v4/accounts/:accountId/browser-rendering/*`.
+`auth-proxy` only injects `CLOUDFLARE_BROWSER_RUN_TOKEN` on `api.cloudflare.com` requests matching `/client/v4/accounts/:accountId/browser-rendering/*` (`cloudflareBrowserRoutes` in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts)). Cloudflare renamed the product from **Browser Rendering** to **Browser Run**, while the REST API path remains `/client/v4/accounts/:accountId/browser-rendering/*`.
 
 ### Permissions to grant
 
@@ -77,7 +77,7 @@ Context7 does **not** support per-endpoint or per-resource fine-grained scopes. 
 
 Official guides: [How Monid works](https://monid.ai/docs/guide/how-it-works), [Create an API key](https://monid.ai/docs/api-reference/api-keys/create-an-api-key), [Scope catalog](https://monid.ai/docs/api-reference/api-keys/list-the-scope-catalog), and [Budget controls](https://monid.ai/docs/api-reference/controls/list-workspace-budget-controls).
 
-`auth-proxy` forwards requests to `api.monid.ai` with `MONID_API_KEY` as a Bearer token (`monidRoutes` in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts)). Restrict the key's scopes in Monid so agents can run tools, manage workflow resources, and inspect balance/usage without altering billing, spend controls, or account access.
+`auth-proxy` forwards requests to `api.monid.ai` with `MONID_API_KEY` as a Bearer token (`monidRoutes` in [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts)). Restrict the key's scopes in Monid so agents can run tools, manage workflow resources, and inspect balance/usage without altering billing, spend controls, or account access.
 
 ### Permissions to grant
 

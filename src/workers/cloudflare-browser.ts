@@ -1,15 +1,15 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { WorkerEntrypoint } from 'cloudflare:workers'
 
-import type { ApiTokenProxyEnv } from '#alchemy'
+import type { CloudflareBrowserProxyEnv } from '#alchemy'
 import { makeIsolateRuntimeCache } from '#src/gateway-middleware.ts'
 
-import { createApiTokenProxyRuntime } from './api-token-runtime.ts'
+import { createCloudflareBrowserProxyRuntime } from './cloudflare-browser-runtime.ts'
 
-const getRuntime = makeIsolateRuntimeCache(createApiTokenProxyRuntime)
+const getRuntime = makeIsolateRuntimeCache(createCloudflareBrowserProxyRuntime)
 
 // Cloudflare Gateway Forward invokes the named GatewayMiddleware WorkerEntrypoint class directly.
-export class GatewayMiddleware extends WorkerEntrypoint<ApiTokenProxyEnv> {
+export class GatewayMiddleware extends WorkerEntrypoint<CloudflareBrowserProxyEnv> {
   public async handle(
     request: Request,
     context: GatewayMiddlewareContext,
@@ -21,7 +21,7 @@ export class GatewayMiddleware extends WorkerEntrypoint<ApiTokenProxyEnv> {
 }
 
 const workerHandler = {
-  async fetch(request: Request, env: ApiTokenProxyEnv): Promise<Response> {
+  async fetch(request: Request, env: CloudflareBrowserProxyEnv): Promise<Response> {
     const response = await getRuntime(env).handleFetch(request)
     return response
   },

@@ -3,18 +3,21 @@ import { describe, expect, it } from '@effect/vitest'
 import { Data, Effect, Option, Ref } from 'effect'
 
 import {
-  apiTokenTestEnv,
   expectedBasic,
   invokeWebHandler,
-  makeApiTokenTestHandler,
+  makeCloudflareBrowserTestHandler,
+  makeContext7TestHandler,
   makeGitHubTestHandler,
+  makeMonidTestHandler,
+  makeProjektorTestHandler,
+  projektorTestEnv,
   runPromise,
 } from '#tests/proxy-harness.ts'
 
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { createApiTokenProxyRuntime } from './workers/api-token-runtime.ts'
 import { createFateDbProxyRuntime } from './workers/fatedb-runtime.ts'
+import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
 
 const firstIndex = 0
 const httpsPort = 443
@@ -80,55 +83,65 @@ const unusedGatewayNext: GatewayMiddlewareNext = async () => {
   return response
 }
 
-describe('auth-proxy-api-token worker', () => {
-  it.effect('injects Worker Secrets for API services and rejects unmatched and other-worker hosts', () =>
+const makeAuthedRequest = (url: string, method: string): Request =>
+  new Request(url, { headers: { authorization: 'Bearer dummy-client-token' }, method })
+
+describe('single-token workers', () => {
+  it.effect('isolates each single-token Worker to its own secret and host(s), rejecting all other hosts', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { captured, handler } = yield* makeApiTokenTestHandler()
-        const cases: [string, string, string][] = [
-          [
-            'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content',
-            'POST',
-            'Bearer cf-browser-token',
-          ],
-          ['https://context7.com/api/v1/search', 'GET', 'Bearer ctx7-token'],
-          ['https://mcp.context7.com/mcp', 'POST', 'Bearer ctx7-token'],
-          ['https://api.monid.ai/v1/monitors', 'GET', 'Bearer monid-token'],
-          ['https://projektor-api.totto2727.dev/v1/issues', 'POST', 'Bearer projektor-token'],
-        ]
+        const cloudflareBrowser = yield* makeCloudflareBrowserTestHandler()
+        const context7 = yield* makeContext7TestHandler()
+        const monid = yield* makeMonidTestHandler()
+        const projektor = yield* makeProjektorTestHandler()
 
-        const statuses = yield* Effect.forEach(cases, ([url, method]) =>
+        const okResponses = yield* Effect.all([
           invokeWebHandler(
-            handler,
-            new Request(url, {
-              headers: { authorization: 'Bearer dummy-client-token' },
-              method,
-            }),
-          ).pipe(Effect.map((response) => response.status)),
-        )
-        const health = yield* invokeWebHandler(handler, new Request('https://auth-proxy-api-token.internal/_health'))
-        const rejectedRequests = [
-          new Request('https://api.cloudflare.com/client/v4/zones', { method: 'GET' }),
-          new Request('https://api.turso.tech/v1/databases', { method: 'GET' }),
-          new Request('https://app-totto2727-ai.turso.io/v2/pipeline', { method: 'POST' }),
-          new Request('https://fatedb.totto2727.dev/api/graphs', { method: 'GET' }),
-          new Request('https://fatedb-api.totto2727.dev/api/graphs', { method: 'GET' }),
-          new Request('https://github.com/totto2727-org/auth-proxy', { method: 'GET' }),
-          new Request('https://api.github.com/repos/totto2727-org/auth-proxy', { method: 'GET' }),
-        ]
-        const rejectedStatuses = yield* Effect.forEach(rejectedRequests, (request) =>
-          invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
-        )
-        const forwarded = yield* Ref.get(captured)
+            cloudflareBrowser.handler,
+            makeAuthedRequest('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/content', 'POST'),
+          ),
+          invokeWebHandler(context7.handler, makeAuthedRequest('https://context7.com/api/v1/search', 'GET')),
+          invokeWebHandler(context7.handler, makeAuthedRequest('https://mcp.context7.com/mcp', 'POST')),
+          invokeWebHandler(monid.handler, makeAuthedRequest('https://api.monid.ai/v1/monitors', 'GET')),
+          invokeWebHandler(
+            projektor.handler,
+            makeAuthedRequest('https://projektor-api.totto2727.dev/v1/issues', 'POST'),
+          ),
+          invokeWebHandler(projektor.handler, new Request('https://auth-proxy-projektor.internal/_health')),
+        ])
+        const rejectedResponses = yield* Effect.all([
+          invokeWebHandler(cloudflareBrowser.handler, new Request('https://api.cloudflare.com/client/v4/zones')),
+          invokeWebHandler(cloudflareBrowser.handler, new Request('https://context7.com/api/v1/search')),
+          invokeWebHandler(cloudflareBrowser.handler, new Request('https://github.com/totto2727-org/auth-proxy')),
+          invokeWebHandler(context7.handler, new Request('https://api.monid.ai/v1/monitors')),
+          invokeWebHandler(
+            monid.handler,
+            new Request('https://projektor-api.totto2727.dev/v1/issues', { method: 'POST' }),
+          ),
+          invokeWebHandler(projektor.handler, new Request('https://fatedb-api.totto2727.dev/api/graphs')),
+        ])
 
-        expect(statuses).toStrictEqual(cases.map(() => httpStatusOk))
-        expect(health.status).toBe(httpStatusOk)
-        expect(forwarded.map((item) => item.authorization)).toStrictEqual(cases.map((entry) => entry[2]))
-        expect(rejectedStatuses).toStrictEqual(rejectedRequests.map(() => httpStatusForbidden))
+        expect(okResponses.map((response) => response.status)).toStrictEqual(okResponses.map(() => httpStatusOk))
+        expect(rejectedResponses.map((response) => response.status)).toStrictEqual(
+          rejectedResponses.map(() => httpStatusForbidden),
+        )
+        expect({
+          cloudflareBrowser: (yield* Ref.get(cloudflareBrowser.captured)).map((item) => item.authorization),
+          context7: (yield* Ref.get(context7.captured)).map((item) => item.authorization),
+          monid: (yield* Ref.get(monid.captured)).map((item) => item.authorization),
+          projektor: (yield* Ref.get(projektor.captured)).map((item) => item.authorization),
+        }).toStrictEqual({
+          cloudflareBrowser: ['Bearer cf-browser-token'],
+          context7: ['Bearer ctx7-token', 'Bearer ctx7-token'],
+          monid: ['Bearer monid-token'],
+          projektor: ['Bearer projektor-token'],
+        })
       }),
     ),
   )
+})
 
+describe('gateway middleware streaming', () => {
   it.effect('streams request and response bodies transparently through GatewayMiddleware next()', () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -139,7 +152,7 @@ describe('auth-proxy-api-token worker', () => {
         const chunkPayload = 'streaming-projektor-request'
         const responsePayload = 'streaming-projektor-response'
 
-        const runtime = createApiTokenProxyRuntime(apiTokenTestEnv)
+        const runtime = createProjektorProxyRuntime(projektorTestEnv)
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
         const request = new Request('https://projektor-api.totto2727.dev/v1/issues', {

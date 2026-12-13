@@ -4,7 +4,7 @@ import { Effect, Layer, Ref } from 'effect'
 import {
   appInstallationToken,
   invokeWebHandler,
-  makeApiTokenTestHandler,
+  makeCloudflareBrowserTestHandler,
   makeGitHubTestHandler,
 } from '#tests/proxy-harness.ts'
 
@@ -19,7 +19,7 @@ describe('http router security hardening', () => {
     Effect.scoped(
       Effect.gen(function* () {
         const github = yield* makeGitHubTestHandler()
-        const apiToken = yield* makeApiTokenTestHandler()
+        const cloudflareBrowser = yield* makeCloudflareBrowserTestHandler()
 
         const blockedGitHubRequests = [
           // Duplicate ?service= HTTP Parameter Pollution
@@ -29,7 +29,7 @@ describe('http router security hardening', () => {
           // Encoded static path segment (FindMyWay.strictConfig disables decodeStaticPath)
           new Request('https://api.github.com/%72epos/totto2727-org/auth-proxy/issues', { method: 'POST' }),
         ]
-        const blockedApiTokenRequests = [
+        const blockedCloudflareRequests = [
           // Semicolon path delimiter smuggling (FindMyWay.strictConfig disables useSemicolonDelimiter)
           new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
             method: 'GET',
@@ -43,12 +43,12 @@ describe('http router security hardening', () => {
         const githubStatuses = yield* Effect.forEach(blockedGitHubRequests, (request) =>
           invokeWebHandler(github.handler, request).pipe(Effect.map((response) => response.status)),
         )
-        const apiTokenStatuses = yield* Effect.forEach(blockedApiTokenRequests, (request) =>
-          invokeWebHandler(apiToken.handler, request).pipe(Effect.map((response) => response.status)),
+        const cloudflareStatuses = yield* Effect.forEach(blockedCloudflareRequests, (request) =>
+          invokeWebHandler(cloudflareBrowser.handler, request).pipe(Effect.map((response) => response.status)),
         )
 
         expect(githubStatuses).toStrictEqual(blockedGitHubRequests.map(() => httpStatusForbidden))
-        expect(apiTokenStatuses).toStrictEqual(blockedApiTokenRequests.map(() => httpStatusForbidden))
+        expect(cloudflareStatuses).toStrictEqual(blockedCloudflareRequests.map(() => httpStatusForbidden))
       }),
     ),
   )

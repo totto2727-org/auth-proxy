@@ -6,7 +6,7 @@ This repository implements the zero-secret authentication proxy middleware for C
 
 - Use `vp run check`, `vp run test`, `vp run dev`, and `vp run ci` as the single task runner entry points defined in `vite.config.ts` (`vp` is used only for format, lint, test, and task running; Alchemy bundles the Cloudflare Worker directly).
 - Keep Worker and Worker Secret (`Config.Redacted` -> `secret_text`) declarations in `alchemy.run.ts`, with `workersDev: { enabled: false, previewsEnabled: false }` on every Worker.
-- Keep each Worker's Cloudflare entrypoint (`GatewayMiddleware` `WorkerEntrypoint` and default `fetch`) under `src/workers/` (`github.ts`, `fatedb.ts`, `api-token.ts`) and shared middleware helpers in `src/gateway-middleware.ts`.
+- Keep each Worker's Cloudflare entrypoint (`GatewayMiddleware` `WorkerEntrypoint` and default `fetch`) under `src/workers/` (`github.ts`, `fatedb.ts`, `cloudflare-browser.ts`, `context7.ts`, `monid.ts`, `projektor.ts`) and shared middleware helpers in `src/gateway-middleware.ts`.
 - Keep credentials in Cloudflare Worker Secrets and never commit real credentials or Alchemy state files.
 
 ## Effect-first and lint policy

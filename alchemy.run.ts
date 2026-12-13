@@ -62,29 +62,65 @@ const createFateDbProxyWorker = Effect.gen(function* () {
   })
 })
 
-const createApiTokenProxyWorker = Effect.gen(function* () {
+const createCloudflareBrowserProxyWorker = Effect.gen(function* () {
   const cloudflareBrowserRunToken = yield* bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN')
-  const context7ApiKey = yield* bindWorkerSecret('CONTEXT7_API_KEY')
-  const monidApiKey = yield* bindWorkerSecret('MONID_API_KEY')
-  const projektorApiToken = yield* bindWorkerSecret('PROJEKTOR_API_TOKEN')
 
-  return yield* Cloudflare.Worker('auth-proxy-api-token', {
+  return yield* Cloudflare.Worker('auth-proxy-cloudflare-browser', {
     compatibility: workerCompatibility,
     env: {
       CLOUDFLARE_BROWSER_RUN_TOKEN: cloudflareBrowserRunToken,
+    },
+    main: './src/workers/cloudflare-browser.ts',
+    name: 'auth-proxy-cloudflare-browser',
+    workersDev: disabledWorkersDev,
+  })
+})
+
+const createContext7ProxyWorker = Effect.gen(function* () {
+  const context7ApiKey = yield* bindWorkerSecret('CONTEXT7_API_KEY')
+
+  return yield* Cloudflare.Worker('auth-proxy-context7', {
+    compatibility: workerCompatibility,
+    env: {
       CONTEXT7_API_KEY: context7ApiKey,
+    },
+    main: './src/workers/context7.ts',
+    name: 'auth-proxy-context7',
+    workersDev: disabledWorkersDev,
+  })
+})
+
+const createMonidProxyWorker = Effect.gen(function* () {
+  const monidApiKey = yield* bindWorkerSecret('MONID_API_KEY')
+
+  return yield* Cloudflare.Worker('auth-proxy-monid', {
+    compatibility: workerCompatibility,
+    env: {
       MONID_API_KEY: monidApiKey,
+    },
+    main: './src/workers/monid.ts',
+    name: 'auth-proxy-monid',
+    workersDev: disabledWorkersDev,
+  })
+})
+
+const createProjektorProxyWorker = Effect.gen(function* () {
+  const projektorApiToken = yield* bindWorkerSecret('PROJEKTOR_API_TOKEN')
+
+  return yield* Cloudflare.Worker('auth-proxy-projektor', {
+    compatibility: workerCompatibility,
+    env: {
       PROJEKTOR_API_TOKEN: projektorApiToken,
     },
-    main: './src/workers/api-token.ts',
-    name: 'auth-proxy-api-token',
+    main: './src/workers/projektor.ts',
+    name: 'auth-proxy-projektor',
     workersDev: disabledWorkersDev,
   })
 })
 
 /*
  * Retained temporarily during Phase 1 cutover so the live Gateway Forward rule (`iac-prod-gateway-auth-proxy-forward`)
- * keeps serving traffic until `infra` switches Gateway Forward to the 3 split Workers (`just cloudflare-up`).
+ * keeps serving traffic until `infra` switches Gateway Forward to the 6 split Workers (`just cloudflare-up`).
  * Remove this Worker, `src/worker.ts`, and `src/legacy-runtime.ts` in Phase 2 after the cutover is verified.
  */
 const createLegacyAuthProxyWorker = Effect.gen(function* () {
@@ -117,7 +153,10 @@ const createLegacyAuthProxyWorker = Effect.gen(function* () {
 
 export type GitHubProxyEnv = Cloudflare.InferEnv<typeof createGitHubProxyWorker>
 export type FateDbProxyEnv = Cloudflare.InferEnv<typeof createFateDbProxyWorker>
-export type ApiTokenProxyEnv = Cloudflare.InferEnv<typeof createApiTokenProxyWorker>
+export type CloudflareBrowserProxyEnv = Cloudflare.InferEnv<typeof createCloudflareBrowserProxyWorker>
+export type Context7ProxyEnv = Cloudflare.InferEnv<typeof createContext7ProxyWorker>
+export type MonidProxyEnv = Cloudflare.InferEnv<typeof createMonidProxyWorker>
+export type ProjektorProxyEnv = Cloudflare.InferEnv<typeof createProjektorProxyWorker>
 export type LegacyAuthProxyEnv = Cloudflare.InferEnv<typeof createLegacyAuthProxyWorker>
 
 // oxlint-disable-next-line import/no-default-export -- Alchemy loads the Stack default export.
@@ -127,13 +166,22 @@ export default Stack(
   Effect.gen(function* () {
     const githubWorker = yield* createGitHubProxyWorker
     const fatedbWorker = yield* createFateDbProxyWorker
-    const apiTokenWorker = yield* createApiTokenProxyWorker
+    const cloudflareBrowserWorker = yield* createCloudflareBrowserProxyWorker
+    const context7Worker = yield* createContext7ProxyWorker
+    const monidWorker = yield* createMonidProxyWorker
+    const projektorWorker = yield* createProjektorProxyWorker
     const legacyWorker = yield* createLegacyAuthProxyWorker
     return {
-      apiToken: { workerId: apiTokenWorker.workerId, workerName: apiTokenWorker.workerName },
+      cloudflareBrowser: {
+        workerId: cloudflareBrowserWorker.workerId,
+        workerName: cloudflareBrowserWorker.workerName,
+      },
+      context7: { workerId: context7Worker.workerId, workerName: context7Worker.workerName },
       fatedb: { workerId: fatedbWorker.workerId, workerName: fatedbWorker.workerName },
       github: { workerId: githubWorker.workerId, workerName: githubWorker.workerName },
       legacy: { workerId: legacyWorker.workerId, workerName: legacyWorker.workerName },
+      monid: { workerId: monidWorker.workerId, workerName: monidWorker.workerName },
+      projektor: { workerId: projektorWorker.workerId, workerName: projektorWorker.workerName },
     }
   }),
 )

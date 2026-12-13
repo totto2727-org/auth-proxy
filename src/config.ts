@@ -1,7 +1,14 @@
 import { Config, ConfigProvider, Schema } from 'effect'
 import type { Layer, Redacted } from 'effect'
 
-import type { ApiTokenProxyEnv, GitHubProxyEnv, LegacyAuthProxyEnv } from '#alchemy'
+import type {
+  CloudflareBrowserProxyEnv,
+  Context7ProxyEnv,
+  GitHubProxyEnv,
+  LegacyAuthProxyEnv,
+  MonidProxyEnv,
+  ProjektorProxyEnv,
+} from '#alchemy'
 
 export const githubSecretNames = ['GH_APP_PRIVATE_KEY', 'GH_PUBLIC_READONLY_TOKEN'] as const
 export type GitHubSecretName = (typeof githubSecretNames)[number]
@@ -17,7 +24,10 @@ export type ApiTokenSecretName = (typeof apiTokenSecretNames)[number]
 export type SecretName = GitHubSecretName | ApiTokenSecretName
 
 export type GitHubConfigEnv = Partial<GitHubProxyEnv>
-export type ApiTokenConfigEnv = Partial<ApiTokenProxyEnv>
+export type CloudflareBrowserConfigEnv = Partial<CloudflareBrowserProxyEnv>
+export type Context7ConfigEnv = Partial<Context7ProxyEnv>
+export type MonidConfigEnv = Partial<MonidProxyEnv>
+export type ProjektorConfigEnv = Partial<ProjektorProxyEnv>
 export type LegacyConfigEnv = Partial<Omit<LegacyAuthProxyEnv, 'FATEDB'>>
 
 export const NonEmptyTrimmedString = Schema.Trim.pipe(Schema.decodeTo(Schema.NonEmptyString))
@@ -35,12 +45,30 @@ export const configProviderLayerFromGitHubEnv = (env: GitHubConfigEnv): Layer.La
     }),
   )
 
-export const configProviderLayerFromApiTokenEnv = (env: ApiTokenConfigEnv): Layer.Layer<never> =>
+export const configProviderLayerFromCloudflareBrowserEnv = (env: CloudflareBrowserConfigEnv): Layer.Layer<never> =>
   ConfigProvider.layer(
     ConfigProvider.fromEnvRecord({
       CLOUDFLARE_BROWSER_RUN_TOKEN: env.CLOUDFLARE_BROWSER_RUN_TOKEN,
+    }),
+  )
+
+export const configProviderLayerFromContext7Env = (env: Context7ConfigEnv): Layer.Layer<never> =>
+  ConfigProvider.layer(
+    ConfigProvider.fromEnvRecord({
       CONTEXT7_API_KEY: env.CONTEXT7_API_KEY,
+    }),
+  )
+
+export const configProviderLayerFromMonidEnv = (env: MonidConfigEnv): Layer.Layer<never> =>
+  ConfigProvider.layer(
+    ConfigProvider.fromEnvRecord({
       MONID_API_KEY: env.MONID_API_KEY,
+    }),
+  )
+
+export const configProviderLayerFromProjektorEnv = (env: ProjektorConfigEnv): Layer.Layer<never> =>
+  ConfigProvider.layer(
+    ConfigProvider.fromEnvRecord({
       PROJEKTOR_API_TOKEN: env.PROJEKTOR_API_TOKEN,
     }),
   )

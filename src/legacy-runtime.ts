@@ -3,7 +3,6 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
 import { configProviderLayerFromLegacyEnv } from './config.ts'
 import type { LegacyConfigEnv } from './config.ts'
 import { fatedbRoutes, makeFateDbBindingLayer } from './fatedb-proxy.ts'
@@ -21,6 +20,10 @@ import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '
 import type { HostProxyRouterShape } from './router.ts'
 import { UpstreamTransportFromHttpClient } from './upstream.ts'
 import type { UpstreamTransport } from './upstream.ts'
+import { cloudflareBrowserRoutes } from './workers/cloudflare-browser-runtime.ts'
+import { context7Routes } from './workers/context7-runtime.ts'
+import { monidRoutes } from './workers/monid-runtime.ts'
+import { projektorRoutes } from './workers/projektor-runtime.ts'
 
 /*
  * Temporary Phase 1 cutover runtime for the legacy `auth-proxy` Worker.
