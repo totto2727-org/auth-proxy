@@ -2,10 +2,11 @@ import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflar
 import { describe, expect, it } from '@effect/vitest'
 import { Data, Effect, Option, Ref } from 'effect'
 
+import { expectedBasic, invokeWebHandler, makeTestHandler, runPromise, testEnv } from '#tests/proxy-harness.ts'
+
 import { createAuthProxyRuntime } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { expectedBasic, invokeWebHandler, makeTestHandler, runPromise, testEnv } from './proxy-test-harness.ts'
 
 const firstIndex = 0
 const httpsPort = 443

@@ -1,14 +1,15 @@
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Ref } from 'effect'
 
-import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import {
   appInstallationToken,
   expectedBasic,
   invokeWebHandler,
   makeInstalledOwnersAppTokenLayer,
   makeTestHandler,
-} from './proxy-test-harness.ts'
+} from '#tests/proxy-harness.ts'
+
+import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 
 const installedOwnersHandler = makeTestHandler(makeInstalledOwnersAppTokenLayer(['totto2727-org']))
 
