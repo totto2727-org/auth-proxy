@@ -1,16 +1,8 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Context, Layer } from 'effect'
-import { SecureRandom, Signature } from 'effect/crypto'
-import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
+import { Context, Predicate } from 'effect'
 
-import { configProviderLayerFromWorkerEnv } from './config.ts'
-import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
-import type { FateDbFetcher } from './fatedb-proxy.ts'
-import { GatewayAuth, GatewayAuthDeny, makeGatewayAuthFromContext } from './gateway-auth.ts'
-import { GitHubAppTokenProviderLive } from './github-app.ts'
-import { AuthProxyPolicyLive } from './policy.ts'
-import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { makeGatewayNextUpstreamTransport, UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
+import { GatewayAuth, makeGatewayAuthFromContext } from './gateway-auth.ts'
+import { makeGatewayNextUpstreamTransport, UpstreamTransport } from './upstream.ts'
 
 export interface AuthProxyRuntime {
   handleGateway: (request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext) => Promise<Response>
@@ -18,49 +10,38 @@ export interface AuthProxyRuntime {
   dispose: () => Promise<void>
 }
 
-export type AuthProxyRuntimeEnv = Partial<Omit<Cloudflare.Env, 'FATEDB'>> & {
-  FATEDB?: FateDbFetcher | undefined
+export interface ManagedWebHandler {
+  dispose: () => Promise<void>
+  handler: (request: Request, context?: Context.Context<never>) => Promise<Response>
 }
 
-// Single top-level composition root: explicitly wires every application layer in one pipeline.
-export const createAuthProxyRuntime = (env: AuthProxyRuntimeEnv): AuthProxyRuntime => {
-  const appLayer = ProxyRouterLive.pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
-    Layer.provideMerge(GitHubAppTokenProviderLive),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
-    Layer.provideMerge(UpstreamTransportFromHttpClient),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbBinding from Worker env.
-    Layer.provideMerge(makeFateDbBindingLayer(env.FATEDB)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
-    Layer.provideMerge(GatewayAuthDeny),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.
-    Layer.provideMerge(Signature.layerWebCrypto),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto SecureRandom.
-    Layer.provideMerge(SecureRandom.layerWebCrypto),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient.
-    Layer.provideMerge(FetchHttpClient.layer),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides AuthProxyPolicyLive.
-    Layer.provideMerge(AuthProxyPolicyLive),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
-    Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Worker env ConfigProvider.
-    Layer.provideMerge(configProviderLayerFromWorkerEnv(env)),
-  )
+export const createGatewayRuntime = (webHandler: ManagedWebHandler): AuthProxyRuntime => ({
+  dispose: webHandler.dispose,
+  handleFetch: async (request) => {
+    const response = await webHandler.handler(request)
+    return response
+  },
+  handleGateway: async (request, context, next) => {
+    const requestContext = Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)).pipe(
+      Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
+    )
+    const response = await webHandler.handler(request, requestContext)
+    return response
+  },
+})
 
-  const webHandler = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, appLayer)
-
-  return {
-    dispose: webHandler.dispose,
-    handleFetch: async (request) => {
-      const response = await webHandler.handler(request)
-      return response
-    },
-    handleGateway: async (request, context, next) => {
-      const requestContext = Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)).pipe(
-        Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
-      )
-      const response = await webHandler.handler(request, requestContext)
-      return response
-    },
+// Lazily initializes and caches one AuthProxyRuntime per Worker env object (one per Cloudflare isolate).
+export const makeIsolateRuntimeCache = <Env extends object>(
+  createRuntime: (env: Env) => AuthProxyRuntime,
+): ((env: Env) => AuthProxyRuntime) => {
+  const cache = new WeakMap<Env, AuthProxyRuntime>()
+  return (env) => {
+    const cached = cache.get(env)
+    if (Predicate.isNotNullish(cached)) {
+      return cached
+    }
+    const runtime = createRuntime(env)
+    cache.set(env, runtime)
+    return runtime
   }
 }

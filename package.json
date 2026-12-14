@@ -10,6 +10,7 @@
   },
   "type": "module",
   "imports": {
+    "#alchemy": "./alchemy.run.ts",
     "#src/*": "./src/*",
     "#tests/*": "./tests/*"
   },

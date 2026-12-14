@@ -1,5 +1,5 @@
 import { Array, Data, Effect, Match, Option } from 'effect'
-import type { Config, Schema } from 'effect'
+import type { Schema } from 'effect'
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpMethod, HttpServerError } from 'effect/http'
 
@@ -8,7 +8,6 @@ import {
   httpStatusBadRequest,
   httpStatusForbidden,
   httpStatusInternalServerError,
-  httpStatusServiceUnavailable,
 } from './http-status.ts'
 import { UpstreamTransport } from './upstream.ts'
 import type { UpstreamError } from './upstream.ts'
@@ -28,12 +27,7 @@ export type DomainProxyError = Data.TaggedEnum<{
 
 export const makeDomainProxyError = Data.taggedEnum<DomainProxyError>()
 
-export type ProxyRouteError =
-  | DomainProxyError
-  | Config.ConfigError
-  | UpstreamError
-  | Schema.SchemaError
-  | HttpServerError.HttpServerError
+export type ProxyRouteError = DomainProxyError | UpstreamError | Schema.SchemaError | HttpServerError.HttpServerError
 
 export const errorResponse = (status: number, message: string): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(message, {
@@ -96,7 +90,6 @@ export const catchProxyRouteErrors = <R>(
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | HttpServerRequest.HttpServerRequest> =>
   effect.pipe(
     Effect.catchTags({
-      ConfigError: () => Effect.succeed(errorResponse(httpStatusServiceUnavailable, 'Required secret is unavailable')),
       GitHubAppAuthFailure: () =>
         Effect.succeed(errorResponse(httpStatusBadGateway, 'GitHub App authentication failed')),
       HttpServerError: (error) =>

@@ -5,13 +5,13 @@ import {
   appInstallationToken,
   expectedBasic,
   invokeWebHandler,
+  makeGitHubTestHandler,
   makeInstalledOwnersAppTokenLayer,
-  makeTestHandler,
 } from '#tests/proxy-harness.ts'
 
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 
-const installedOwnersHandler = makeTestHandler(makeInstalledOwnersAppTokenLayer(['totto2727-org']))
+const installedOwnersHandler = makeGitHubTestHandler(makeInstalledOwnersAppTokenLayer(['totto2727-org']))
 
 const githubGraphQLRequest = (body: Record<string, unknown>): Request =>
   new Request('https://api.github.com/graphql', { body: JSON.stringify(body), method: 'POST' })

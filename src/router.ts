@@ -1,20 +1,10 @@
-import { Context, Effect, Layer, Option, Record, String } from 'effect'
-import type { Scope } from 'effect'
-import type { Signature } from 'effect/crypto'
+import { Effect, Option, Record, String } from 'effect'
+import type { Context, Scope } from 'effect'
 import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
-import type { HttpClient } from 'effect/http'
 
-import { cloudflareBrowserRoutes, context7Routes, monidRoutes, projektorRoutes } from './api-token-proxy.ts'
-import { fatedbRoutes } from './fatedb-proxy.ts'
-import type { FateDbBinding } from './fatedb-proxy.ts'
-import type { GatewayAuth } from './gateway-auth.ts'
-import type { GitHubAppTokenProvider } from './github-app.ts'
-import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
 import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
-import type { AuthProxyPolicy } from './policy.ts'
 import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
 import type { ProxyRouteError } from './proxy.ts'
-import type { UpstreamTransport } from './upstream.ts'
 
 const maxRouteParamLength = 512
 
@@ -23,32 +13,21 @@ export const authProxyRouterConfig: Partial<FindMyWay.RouterConfig> = {
   maxParamLength: maxRouteParamLength,
 }
 
-export type ProxyRouteServices =
-  | AuthProxyPolicy
-  | FateDbBinding
-  | GatewayAuth
-  | GitHubAppTokenProvider
-  | HttpClient.HttpClient
-  | Signature.Signature
-  | UpstreamTransport
-
-type CompiledHostEffect = Effect.Effect<
+export type CompiledHostEffect<R> = Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   ProxyRouteError,
-  Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouteServices
+  Scope.Scope | HttpServerRequest.HttpServerRequest | R
 >
 
-export interface ProxyRouterShape {
+export interface HostProxyRouterShape<R> {
   dispatch: (
     targetUrl: URL,
   ) => Effect.Effect<
     HttpServerResponse.HttpServerResponse,
     never,
-    Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouteServices
+    Scope.Scope | HttpServerRequest.HttpServerRequest | R
   >
 }
-
-export class ProxyRouter extends Context.Service<ProxyRouter, ProxyRouterShape>()('auth-proxy/ProxyRouter') {}
 
 const workerDirectRoutes = [
   HttpRouter.route(
@@ -61,34 +40,11 @@ const workerDirectRoutes = [
   ),
 ]
 
-const compileRoutes = (
-  routes: HttpRouter.Route<ProxyRouteError, ProxyRouteServices>[],
-): Effect.Effect<CompiledHostEffect, never, Scope.Scope> => HttpRouter.toHttpEffect(HttpRouter.addAll(routes))
-
-export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
-  ProxyRouter,
+export const makeHostProxyRouter = <R>(
+  exactHostHandlers: Record<string, CompiledHostEffect<R>>,
+): Effect.Effect<HostProxyRouterShape<R>, never, Scope.Scope> =>
   Effect.gen(function* () {
-    const githubWebHandler = yield* compileRoutes(githubDotComRoutes)
-    const githubApiHandler = yield* compileRoutes(githubApiRoutes)
-    const githubUploadsHandler = yield* compileRoutes(githubUploadsRoutes)
-    const fatedbHandler = yield* compileRoutes(fatedbRoutes)
-    const cloudflareHandler = yield* compileRoutes(cloudflareBrowserRoutes)
-    const context7Handler = yield* compileRoutes(context7Routes)
-    const monidHandler = yield* compileRoutes(monidRoutes)
-    const projektorHandler = yield* compileRoutes(projektorRoutes)
-    const workerDirectHandler = yield* compileRoutes(workerDirectRoutes)
-
-    const exactHostHandlers: Record<string, CompiledHostEffect> = {
-      'api.cloudflare.com': cloudflareHandler,
-      'api.github.com': githubApiHandler,
-      'api.monid.ai': monidHandler,
-      'context7.com': context7Handler,
-      'fatedb-api.totto2727.dev': fatedbHandler,
-      'github.com': githubWebHandler,
-      'mcp.context7.com': context7Handler,
-      'projektor-api.totto2727.dev': projektorHandler,
-      'uploads.github.com': githubUploadsHandler,
-    }
+    const workerDirectHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(workerDirectRoutes))
 
     return {
       dispatch: (targetUrl) => {
@@ -107,19 +63,21 @@ export const ProxyRouterLive: Layer.Layer<ProxyRouter> = Layer.effect(
         )
       },
     }
-  }),
-)
+  })
 
-export const dispatchProxyRequest: Effect.Effect<
+export const dispatchWithRouter = <RouterService, R>(
+  routerService: Context.Service<RouterService, HostProxyRouterShape<R>>,
+): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   never,
-  Scope.Scope | HttpServerRequest.HttpServerRequest | ProxyRouter | ProxyRouteServices
-> = Effect.gen(function* () {
-  const request = yield* HttpServerRequest.HttpServerRequest
-  const targetUrl = resolveTargetUrl(request)
-  if (Option.isNone(targetUrl)) {
-    return errorResponse(httpStatusBadRequest, 'Invalid target URL')
-  }
-  const router = yield* ProxyRouter
-  return yield* router.dispatch(targetUrl.value)
-})
+  Scope.Scope | HttpServerRequest.HttpServerRequest | RouterService | R
+> =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const targetUrl = resolveTargetUrl(request)
+    if (Option.isNone(targetUrl)) {
+      return errorResponse(httpStatusBadRequest, 'Invalid target URL')
+    }
+    const router = yield* routerService
+    return yield* router.dispatch(targetUrl.value)
+  })

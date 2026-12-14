@@ -1,27 +1,28 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { env, WorkerEntrypoint } from 'cloudflare:workers'
+import { WorkerEntrypoint } from 'cloudflare:workers'
 
-import { createAuthProxyRuntime } from './gateway-middleware.ts'
+import type { LegacyAuthProxyEnv } from '#alchemy'
 
-// Built once at Worker module initialization so token caches persist per isolate without capturing a request IoContext.
-const runtime = createAuthProxyRuntime(env)
+import { makeIsolateRuntimeCache } from './gateway-middleware.ts'
+import { createLegacyProxyRuntime } from './legacy-runtime.ts'
 
-// Cloudflare Gateway Forward invokes the named GatewayMiddleware WorkerEntrypoint class directly.
-export class GatewayMiddleware extends WorkerEntrypoint {
-  // oxlint-disable-next-line eslint/class-methods-use-this -- Cloudflare WorkerEntrypoint requires an instance handle method.
+const getRuntime = makeIsolateRuntimeCache(createLegacyProxyRuntime)
+
+// Temporary Phase 1 cutover entrypoint for the legacy `auth-proxy` Worker.
+export class GatewayMiddleware extends WorkerEntrypoint<LegacyAuthProxyEnv> {
   public async handle(
     request: Request,
     context: GatewayMiddlewareContext,
     next: GatewayMiddlewareNext,
   ): Promise<Response> {
-    const response = await runtime.handleGateway(request, context, next)
+    const response = await getRuntime(this.env).handleGateway(request, context, next)
     return response
   }
 }
 
 const workerHandler = {
-  async fetch(request: Request): Promise<Response> {
-    const response = await runtime.handleFetch(request)
+  async fetch(request: Request, env: LegacyAuthProxyEnv): Promise<Response> {
+    const response = await getRuntime(env).handleFetch(request)
     return response
   },
 }

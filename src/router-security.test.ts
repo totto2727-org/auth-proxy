@@ -1,115 +1,57 @@
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Ref } from 'effect'
-import type { Scope } from 'effect'
-import { SecureRandom, Signature } from 'effect/crypto'
-import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
-import { configProviderLayerFromWorkerEnv } from './config.ts'
-import type { WorkerConfigEnv } from './config.ts'
-import { makeFateDbBindingLayer } from './fatedb-proxy.ts'
-import { GatewayAuthDeny } from './gateway-auth.ts'
+import {
+  appInstallationToken,
+  invokeWebHandler,
+  makeCloudflareBrowserTestHandler,
+  makeContext7TestHandler,
+  makeGitHubTestHandler,
+  makeMonidTestHandler,
+} from '#tests/proxy-harness.ts'
+
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
-import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
-import { AuthProxyPolicy, AuthProxyPolicyLive, defaultAuthProxyPolicy } from './policy.ts'
-import { authProxyRouterConfig, dispatchProxyRequest, ProxyRouterLive } from './router.ts'
-import { UpstreamTransport } from './upstream.ts'
+import { httpStatusForbidden, httpStatusInternalServerError, httpStatusOk } from './http-status.ts'
+import { AuthProxyPolicy, defaultAuthProxyPolicy } from './policy.ts'
 
 const longRepoNameLength = 100
-
-const testEnv: WorkerConfigEnv = {
-  CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
-  CONTEXT7_API_KEY: 'ctx7-token',
-  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
-  MONID_API_KEY: 'monid-token',
-  PROJEKTOR_API_TOKEN: 'projektor-token',
-}
-
-type WebRequestHandler = (request: Request) => Promise<Response>
-
-const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
-  Effect.promise(async () => {
-    const result = await thunk()
-    return result
-  })
-
-const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
-  runPromise(async () => {
-    const response = await handler(request)
-    return response
-  })
-
-const noopHttpClient = HttpClient.make((request) =>
-  Effect.succeed(HttpClientResponse.fromWeb(request, new Response('', { status: httpStatusOk }))),
-)
-
-const makeSecurityTestHandler = (
-  policyLayer?: Layer.Layer<AuthProxyPolicy>,
-): Effect.Effect<{ authorizations: Ref.Ref<(string | undefined)[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
-  Effect.gen(function* () {
-    const authorizations = yield* Ref.make<(string | undefined)[]>([])
-    const transportLayer = Layer.succeed(UpstreamTransport, {
-      forward: ({ headers }) =>
-        Effect.gen(function* () {
-          yield* Ref.update(authorizations, (items) => [...items, headers['authorization']])
-          return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
-        }),
-    })
-    const fateDbLayer = makeFateDbBindingLayer(undefined)
-    const testLayer = ProxyRouterLive.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
-      Layer.provideMerge(GitHubAppTokenProviderStatic('ghs_app_installation_token')),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides FateDbBinding layer.
-      Layer.provideMerge(fateDbLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides deny-by-default GatewayAuth.
-      Layer.provideMerge(GatewayAuthDeny),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides noop HttpClient.
-      Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, noopHttpClient)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto Signature.
-      Layer.provideMerge(Signature.layerWebCrypto),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides WebCrypto SecureRandom.
-      Layer.provideMerge(SecureRandom.layerWebCrypto),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
-      Layer.provideMerge(transportLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides AuthProxyPolicy.
-      Layer.provideMerge(policyLayer ?? AuthProxyPolicyLive),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
-      Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides test env ConfigProvider.
-      Layer.provideMerge(configProviderLayerFromWorkerEnv(testEnv)),
-    )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchProxyRequest, testLayer)
-    yield* Effect.addFinalizer(() => runPromise(dispose))
-    return { authorizations, handler }
-  })
+const zeroCalls = 0
 
 describe('http router security hardening', () => {
-  it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses', () =>
+  it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses across split workers', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { handler } = yield* makeSecurityTestHandler()
+        const github = yield* makeGitHubTestHandler()
+        const cloudflareBrowser = yield* makeCloudflareBrowserTestHandler()
 
-        const blockedRequests = [
+        const blockedGitHubRequests = [
           // Duplicate ?service= HTTP Parameter Pollution
           new Request(
             'https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack&service=git-receive-pack',
           ),
-          // Semicolon path delimiter smuggling (FindMyWay.strictConfig disables useSemicolonDelimiter)
-          new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
-            method: 'GET',
-          }),
           // Encoded static path segment (FindMyWay.strictConfig disables decodeStaticPath)
           new Request('https://api.github.com/%72epos/totto2727-org/auth-proxy/issues', { method: 'POST' }),
+        ]
+        const blockedCloudflareRequests = [
+          // Semicolon path delimiter smuggling (FindMyWay.strictConfig disables useSemicolonDelimiter)
+          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
+            method: 'GET',
+          }),
           // Strict segment boundaries (previously vulnerable to includes)
-          new Request('https://api.cloudflare.com/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
+          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
             method: 'GET',
           }),
         ]
 
-        const statuses = yield* Effect.forEach(blockedRequests, (request) =>
-          invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+        const githubStatuses = yield* Effect.forEach(blockedGitHubRequests, (request) =>
+          invokeWebHandler(github.handler, request).pipe(Effect.map((response) => response.status)),
+        )
+        const cloudflareStatuses = yield* Effect.forEach(blockedCloudflareRequests, (request) =>
+          invokeWebHandler(cloudflareBrowser.handler, request).pipe(Effect.map((response) => response.status)),
         )
 
-        expect(statuses).toStrictEqual(blockedRequests.map(() => httpStatusForbidden))
+        expect(githubStatuses).toStrictEqual(blockedGitHubRequests.map(() => httpStatusForbidden))
+        expect(cloudflareStatuses).toStrictEqual(blockedCloudflareRequests.map(() => httpStatusForbidden))
       }),
     ),
   )
@@ -117,7 +59,7 @@ describe('http router security hardening', () => {
   it.effect('supports >100-char repository names and HEAD fallback to GET routes', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { handler } = yield* makeSecurityTestHandler()
+        const { handler } = yield* makeGitHubTestHandler()
         const longRepo = `${'a'.repeat(longRepoNameLength)}.git`
 
         const longUploadPack = yield* invokeWebHandler(
@@ -133,7 +75,7 @@ describe('http router security hardening', () => {
         )
         const headHealth = yield* invokeWebHandler(
           handler,
-          new Request('https://auth-proxy.workers.dev/_health', { method: 'HEAD' }),
+          new Request('https://auth-proxy-github.internal/_health', { method: 'HEAD' }),
         )
 
         expect([longUploadPack.status, headGithub.status, headHealth.status]).toStrictEqual([
@@ -154,7 +96,10 @@ describe('auth proxy policy layer override', () => {
           ...defaultAuthProxyPolicy,
           githubAllowedOwners: ['custom-owner'],
         })
-        const { authorizations, handler } = yield* makeSecurityTestHandler(customPolicyLayer)
+        const { captured, handler } = yield* makeGitHubTestHandler(
+          GitHubAppTokenProviderStatic(appInstallationToken),
+          customPolicyLayer,
+        )
 
         const blockedDefaultOwner = yield* invokeWebHandler(
           handler,
@@ -170,13 +115,57 @@ describe('auth proxy policy layer override', () => {
             method: 'POST',
           }),
         )
-        const forwardedAuths = yield* Ref.get(authorizations)
+        const forwarded = yield* Ref.get(captured)
 
         expect([blockedDefaultOwner.status, allowedCustomOwner.status]).toStrictEqual([
           httpStatusForbidden,
           httpStatusOk,
         ])
-        expect(forwardedAuths).toStrictEqual(['Bearer ghs_app_installation_token'])
+        expect(forwarded.map((item) => item.authorization)).toStrictEqual([`Bearer ${appInstallationToken}`])
+      }),
+    ),
+  )
+})
+
+describe('missing or blank credential rejection', () => {
+  it.effect('fails with 500 when required secrets or GitHub credentials are missing or blank', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const missingContext7 = yield* makeContext7TestHandler({ CONTEXT7_API_KEY: undefined })
+        const blankMonid = yield* makeMonidTestHandler({ MONID_API_KEY: '   ' })
+        const blankBrowser = yield* makeCloudflareBrowserTestHandler(undefined, {
+          CLOUDFLARE_BROWSER_RUN_TOKEN: '   ',
+        })
+        const missingGitHubRead = yield* makeGitHubTestHandler(undefined, undefined, {
+          GH_PUBLIC_READONLY_TOKEN: '  ',
+        })
+
+        const responses = yield* Effect.all([
+          invokeWebHandler(missingContext7.handler, new Request('https://context7.com/api/v1/search')),
+          invokeWebHandler(blankMonid.handler, new Request('https://api.monid.ai/v1/monitors')),
+          invokeWebHandler(
+            blankBrowser.handler,
+            new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown', {
+              method: 'POST',
+            }),
+          ),
+          invokeWebHandler(missingGitHubRead.handler, new Request('https://github.com/torvalds/linux')),
+        ])
+
+        expect(responses.map((response) => response.status)).toStrictEqual(
+          responses.map(() => httpStatusInternalServerError),
+        )
+        expect({
+          browser: (yield* Ref.get(blankBrowser.captured)).length,
+          context7: (yield* Ref.get(missingContext7.captured)).length,
+          github: (yield* Ref.get(missingGitHubRead.captured)).length,
+          monid: (yield* Ref.get(blankMonid.captured)).length,
+        }).toStrictEqual({
+          browser: zeroCalls,
+          context7: zeroCalls,
+          github: zeroCalls,
+          monid: zeroCalls,
+        })
       }),
     ),
   )

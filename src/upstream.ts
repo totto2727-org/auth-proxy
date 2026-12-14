@@ -81,32 +81,44 @@ const buildOutgoingBody = (
   return HttpBody.stream(request.stream)
 }
 
+export const forwardViaHttpClient = ({
+  bodyOverride,
+  headers,
+  request,
+  targetUrl,
+}: ForwardOptions): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError, HttpClient.HttpClient> =>
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient
+    const sanitized = stripHopByHopHeaders(headers)
+    const outgoing = HttpClientRequest.make(toHttpMethod(request.method))(targetUrl.toString()).pipe(
+      HttpClientRequest.setHeaders(sanitized),
+      HttpClientRequest.setBody(buildOutgoingBody(request, bodyOverride)),
+    )
+    const upstreamResponse = yield* client.execute(outgoing).pipe(
+      Effect.mapError((cause) =>
+        makeUpstreamError.UpstreamFailure({
+          cause,
+          message: `Upstream request to ${targetUrl.host} failed`,
+        }),
+      ),
+    )
+    return HttpServerResponse.stream(upstreamResponse.stream, {
+      headers: stripHopByHopHeaders(upstreamResponse.headers),
+      status: upstreamResponse.status,
+    })
+  })
+
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(
     UpstreamTransport,
     Effect.gen(function* () {
       const client = yield* HttpClient.HttpClient
       return {
-        forward: ({ bodyOverride, headers, request, targetUrl }) =>
-          Effect.gen(function* () {
-            const sanitized = stripHopByHopHeaders(headers)
-            const outgoing = HttpClientRequest.make(toHttpMethod(request.method))(targetUrl.toString()).pipe(
-              HttpClientRequest.setHeaders(sanitized),
-              HttpClientRequest.setBody(buildOutgoingBody(request, bodyOverride)),
-            )
-            const upstreamResponse = yield* client.execute(outgoing).pipe(
-              Effect.mapError((cause) =>
-                makeUpstreamError.UpstreamFailure({
-                  cause,
-                  message: `Upstream request to ${targetUrl.host} failed`,
-                }),
-              ),
-            )
-            return HttpServerResponse.stream(upstreamResponse.stream, {
-              headers: stripHopByHopHeaders(upstreamResponse.headers),
-              status: upstreamResponse.status,
-            })
-          }),
+        forward: (options) =>
+          forwardViaHttpClient(options).pipe(
+            // oxlint-disable-next-line rules/no-effect-provide -- Adapter closes over HttpClient captured at layer construction.
+            Effect.provideService(HttpClient.HttpClient, client),
+          ),
       }
     }),
   )
