@@ -185,6 +185,7 @@ const forwardGitReceivePack = (
   DomainProxyError | UpstreamError,
   | AuthProxyPolicy
   | GitHubAppTokenProvider
+  | GitHubCredentials
   | HttpServerRequest.HttpServerRequest
   | Signature.Signature
   | UpstreamTransport
@@ -245,6 +246,7 @@ const forwardRestWriteForOwner = (
   DomainProxyError | UpstreamError,
   | AuthProxyPolicy
   | GitHubAppTokenProvider
+  | GitHubCredentials
   | HttpServerRequest.HttpServerRequest
   | Signature.Signature
   | UpstreamTransport

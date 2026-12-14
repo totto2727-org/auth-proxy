@@ -15,9 +15,11 @@ export class GitHubCredentials extends Context.Service<GitHubCredentials, GitHub
   'auth-proxy/GitHubCredentials',
 ) {}
 
+export const makeGitHubCredentials = (env: GitHubConfigEnv): GitHubCredentialsShape => ({
+  appId: decodeNonEmptyString(env.GH_APP_ID, 'GH_APP_ID'),
+  appPrivateKey: decodeNonEmptySecret(env.GH_APP_PRIVATE_KEY, 'GH_APP_PRIVATE_KEY'),
+  publicReadonlyToken: decodeNonEmptySecret(env.GH_PUBLIC_READONLY_TOKEN, 'GH_PUBLIC_READONLY_TOKEN'),
+})
+
 export const makeGitHubCredentialsLayer = (env: GitHubConfigEnv): Layer.Layer<GitHubCredentials> =>
-  Layer.succeed(GitHubCredentials, {
-    appId: decodeNonEmptyString(env.GH_APP_ID, 'GH_APP_ID'),
-    appPrivateKey: decodeNonEmptySecret(env.GH_APP_PRIVATE_KEY, 'GH_APP_PRIVATE_KEY'),
-    publicReadonlyToken: decodeNonEmptySecret(env.GH_PUBLIC_READONLY_TOKEN, 'GH_PUBLIC_READONLY_TOKEN'),
-  })
+  Layer.succeed(GitHubCredentials, makeGitHubCredentials(env))

@@ -1,47 +1,43 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Context, Predicate } from 'effect'
+import { Context } from 'effect'
 
 import { GatewayAuth, makeGatewayAuthFromContext } from './gateway-auth.ts'
 import { makeGatewayNextUpstreamTransport, UpstreamTransport } from './upstream.ts'
 
-export interface AuthProxyRuntime {
-  handleGateway: (request: Request, context: GatewayMiddlewareContext, next: GatewayMiddlewareNext) => Promise<Response>
-  handleFetch: (request: Request) => Promise<Response>
+export interface GatewayRequestInput<Env> {
+  context: GatewayMiddlewareContext
+  env: Env
+  next: GatewayMiddlewareNext
+  request: Request
+}
+
+export interface AuthProxyRuntime<Env> {
+  handleGateway: (input: GatewayRequestInput<Env>) => Promise<Response>
+  handleFetch: (request: Request, env: Env) => Promise<Response>
   dispose: () => Promise<void>
 }
 
-export interface ManagedWebHandler {
+export interface ManagedWebHandler<EnvServices> {
   dispose: () => Promise<void>
-  handler: (request: Request, context?: Context.Context<never>) => Promise<Response>
+  handler: (request: Request, context: Context.Context<EnvServices>) => Promise<Response>
 }
 
-export const createGatewayRuntime = (webHandler: ManagedWebHandler): AuthProxyRuntime => ({
+// Injects per-request env services and Gateway bindings into each request's Context without caching env across requests.
+export const createGatewayRuntime = <Env, EnvServices>(
+  webHandler: ManagedWebHandler<EnvServices>,
+  buildEnvContext: (env: Env) => Context.Context<EnvServices>,
+): AuthProxyRuntime<Env> => ({
   dispose: webHandler.dispose,
-  handleFetch: async (request) => {
-    const response = await webHandler.handler(request)
+  handleFetch: async (request, env) => {
+    const response = await webHandler.handler(request, buildEnvContext(env))
     return response
   },
-  handleGateway: async (request, context, next) => {
-    const requestContext = Context.make(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)).pipe(
+  handleGateway: async ({ context, env, next, request }) => {
+    const requestContext = buildEnvContext(env).pipe(
+      Context.add(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)),
       Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
     )
     const response = await webHandler.handler(request, requestContext)
     return response
   },
 })
-
-// Lazily initializes and caches one AuthProxyRuntime per Worker env object (one per Cloudflare isolate).
-export const makeIsolateRuntimeCache = <Env extends object>(
-  createRuntime: (env: Env) => AuthProxyRuntime,
-): ((env: Env) => AuthProxyRuntime) => {
-  const cache = new WeakMap<Env, AuthProxyRuntime>()
-  return (env) => {
-    const cached = cache.get(env)
-    if (Predicate.isNotNullish(cached)) {
-      return cached
-    }
-    const runtime = createRuntime(env)
-    cache.set(env, runtime)
-    return runtime
-  }
-}

@@ -8,8 +8,7 @@ import { createGatewayRuntime } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
 import { GitHubAppTokenProviderLive } from '#src/github-app.ts'
 import type { GitHubAppTokenProvider } from '#src/github-app.ts'
-import { makeGitHubCredentialsLayer } from '#src/github-credentials.ts'
-import type { GitHubCredentials } from '#src/github-credentials.ts'
+import { GitHubCredentials, makeGitHubCredentials } from '#src/github-credentials.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from '#src/github-proxy.ts'
 import { AuthProxyPolicyLive } from '#src/policy.ts'
 import type { AuthProxyPolicy } from '#src/policy.ts'
@@ -48,8 +47,8 @@ export const GitHubProxyRouterLive: Layer.Layer<GitHubProxyRouter> = Layer.effec
 
 export const dispatchGitHubProxyRequest = dispatchWithRouter(GitHubProxyRouter)
 
-export const createGitHubProxyRuntime = (env: GitHubConfigEnv): AuthProxyRuntime => {
-  const appLayer = GitHubProxyRouterLive.pipe(
+export const createGitHubProxyRuntime = (): AuthProxyRuntime<GitHubConfigEnv> => {
+  const staticAppLayer = GitHubProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
     Layer.provideMerge(GitHubAppTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
@@ -64,9 +63,9 @@ export const createGitHubProxyRuntime = (env: GitHubConfigEnv): AuthProxyRuntime
     Layer.provideMerge(AuthProxyPolicyLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides typed GitHubCredentials from Worker env.
-    Layer.provideMerge(makeGitHubCredentialsLayer(env)),
   )
 
-  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchGitHubProxyRequest, appLayer))
+  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchGitHubProxyRequest, staticAppLayer), (env) =>
+    Context.make(GitHubCredentials, makeGitHubCredentials(env)),
+  )
 }

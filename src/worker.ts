@@ -3,10 +3,10 @@ import { WorkerEntrypoint } from 'cloudflare:workers'
 
 import type { LegacyAuthProxyEnv } from '#alchemy'
 
-import { makeIsolateRuntimeCache } from './gateway-middleware.ts'
 import { createLegacyProxyRuntime } from './legacy-runtime.ts'
 
-const getRuntime = makeIsolateRuntimeCache(createLegacyProxyRuntime)
+// Static isolate-level runtime: compiles the router once and injects per-request env without caching env.
+const runtime = createLegacyProxyRuntime()
 
 // Temporary Phase 1 cutover entrypoint for the legacy `auth-proxy` Worker.
 export class GatewayMiddleware extends WorkerEntrypoint<LegacyAuthProxyEnv> {
@@ -15,14 +15,14 @@ export class GatewayMiddleware extends WorkerEntrypoint<LegacyAuthProxyEnv> {
     context: GatewayMiddlewareContext,
     next: GatewayMiddlewareNext,
   ): Promise<Response> {
-    const response = await getRuntime(this.env).handleGateway(request, context, next)
+    const response = await runtime.handleGateway({ context, env: this.env, next, request })
     return response
   }
 }
 
 const workerHandler = {
   async fetch(request: Request, env: LegacyAuthProxyEnv): Promise<Response> {
-    const response = await getRuntime(env).handleFetch(request)
+    const response = await runtime.handleFetch(request, env)
     return response
   },
 }

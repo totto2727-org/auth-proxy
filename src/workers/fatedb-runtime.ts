@@ -1,8 +1,8 @@
-import { Context, Effect, Layer } from 'effect'
+import { Context, Effect, Layer, Option } from 'effect'
 import { HttpEffect, HttpRouter } from 'effect/http'
 
-import { fatedbRoutes, makeFateDbBindingLayer } from '#src/fatedb-proxy.ts'
-import type { FateDbBinding, FateDbFetcher } from '#src/fatedb-proxy.ts'
+import { FateDbBinding, fatedbRoutes } from '#src/fatedb-proxy.ts'
+import type { FateDbFetcher } from '#src/fatedb-proxy.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
 import type { GatewayAuth } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -34,15 +34,15 @@ export const FateDbProxyRouterLive: Layer.Layer<FateDbProxyRouter> = Layer.effec
 
 export const dispatchFateDbProxyRequest = dispatchWithRouter(FateDbProxyRouter)
 
-export const createFateDbProxyRuntime = (env: FateDbProxyRuntimeEnv): AuthProxyRuntime => {
-  const appLayer = FateDbProxyRouterLive.pipe(
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FateDbBinding from Worker env.
-    Layer.provideMerge(makeFateDbBindingLayer(env.FATEDB)),
+export const createFateDbProxyRuntime = (): AuthProxyRuntime<FateDbProxyRuntimeEnv> => {
+  const staticAppLayer = FateDbProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
   )
 
-  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchFateDbProxyRequest, appLayer))
+  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchFateDbProxyRequest, staticAppLayer), (env) =>
+    Context.make(FateDbBinding, Option.fromNullishOr(env.FATEDB)),
+  )
 }
