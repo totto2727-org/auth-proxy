@@ -44,14 +44,6 @@ Configure the GitHub `production` environment ([`Settings -> Environments -> pro
 | `MONID_API_KEY`                | `Secret`   | `auth-proxy-monid`              | Scoped Bearer token for Monid API (`api.monid.ai`) ([how to create it](docs/service-credentials.md#3-create-monid_api_key))                                                                                                |
 | `PROJEKTOR_API_TOKEN`          | `Secret`   | `auth-proxy-projektor`          | Scoped Bearer token for Projektor API ([how to create it](docs/service-credentials.md#4-create-projektor_api_token))                                                                                                       |
 
-### Zero-downtime cutover from the legacy single `auth-proxy` Worker
-
-Because `totto2727-org/infra` resolves each Worker's immutable ID via `cloudflare.getWorkersOutput` and the existing Gateway `Forward` rule (`iac-prod-gateway-auth-proxy-forward`) still points at the legacy `auth-proxy` Worker until `just cloudflare-up` runs, `alchemy.run.ts` temporarily retains the legacy `auth-proxy` Worker (`src/worker.ts`, also with `workersDev: { enabled: false, previewsEnabled: false }`) during Phase 1:
-
-1. **Phase 1 — Deploy the 6 new Workers**: Merge the `auth-proxy` split PR so `.github/workflows/deploy.yml` deploys all 6 service-isolated Workers alongside the legacy `auth-proxy` Worker without interrupting live Gateway traffic.
-2. **Phase 1 — Cut over Gateway `Forward` in `infra`**: Merge the `infra` split PR, run `just cloudflare-preview`, unprotect the retired `iac-prod-gateway-auth-proxy-forward` Pulumi resource (`pulumi state unprotect` on its URN), and run `just cloudflare-up` so Gateway `Forward` routes each service to its dedicated Worker.
-3. **Phase 2 — Retire the legacy `auth-proxy` Worker**: After verifying traffic on the 6 new Workers, merge the follow-up cleanup PR removing `createLegacyAuthProxyWorker` from `alchemy.run.ts`, `src/worker.ts`, `src/legacy-runtime.ts`, and `configProviderLayerFromLegacyEnv` from `src/config.ts`, then deploy to delete the unused `auth-proxy` Worker from Cloudflare.
-
 ## Verification
 
 ```sh

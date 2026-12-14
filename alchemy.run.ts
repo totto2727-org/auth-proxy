@@ -116,46 +116,12 @@ const createProjektorProxyWorker = Effect.gen(function* () {
   })
 })
 
-/*
- * Retained temporarily during Phase 1 cutover so the live Gateway Forward rule (`iac-prod-gateway-auth-proxy-forward`)
- * keeps serving traffic until `infra` switches Gateway Forward to the 6 split Workers (`just cloudflare-up`).
- * Remove this Worker, `src/worker.ts`, and `src/legacy-runtime.ts` in Phase 2 after the cutover is verified.
- */
-const createLegacyAuthProxyWorker = Effect.gen(function* () {
-  const ghAppId = yield* Config.String('GH_APP_ID')
-  const cloudflareBrowserRunToken = yield* bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN')
-  const context7ApiKey = yield* bindWorkerSecret('CONTEXT7_API_KEY')
-  const ghAppPrivateKey = yield* bindWorkerSecret('GH_APP_PRIVATE_KEY')
-  const ghPublicReadonlyToken = yield* bindWorkerSecret('GH_PUBLIC_READONLY_TOKEN')
-  const monidApiKey = yield* bindWorkerSecret('MONID_API_KEY')
-  const projektorApiToken = yield* bindWorkerSecret('PROJEKTOR_API_TOKEN')
-  const fatedb = Cloudflare.Worker.lookup({ name: 'fatedb' })
-
-  return yield* Cloudflare.Worker('auth-proxy', {
-    compatibility: workerCompatibility,
-    env: {
-      CLOUDFLARE_BROWSER_RUN_TOKEN: cloudflareBrowserRunToken,
-      CONTEXT7_API_KEY: context7ApiKey,
-      FATEDB: Cloudflare.WorkerEntrypoint(fatedb, 'InternalProxyEntrypoint'),
-      GH_APP_ID: ghAppId,
-      GH_APP_PRIVATE_KEY: ghAppPrivateKey,
-      GH_PUBLIC_READONLY_TOKEN: ghPublicReadonlyToken,
-      MONID_API_KEY: monidApiKey,
-      PROJEKTOR_API_TOKEN: projektorApiToken,
-    },
-    main: './src/worker.ts',
-    name: 'auth-proxy',
-    workersDev: disabledWorkersDev,
-  })
-})
-
 export type GitHubProxyEnv = Cloudflare.InferEnv<typeof createGitHubProxyWorker>
 export type FateDbProxyEnv = Cloudflare.InferEnv<typeof createFateDbProxyWorker>
 export type CloudflareBrowserProxyEnv = Cloudflare.InferEnv<typeof createCloudflareBrowserProxyWorker>
 export type Context7ProxyEnv = Cloudflare.InferEnv<typeof createContext7ProxyWorker>
 export type MonidProxyEnv = Cloudflare.InferEnv<typeof createMonidProxyWorker>
 export type ProjektorProxyEnv = Cloudflare.InferEnv<typeof createProjektorProxyWorker>
-export type LegacyAuthProxyEnv = Cloudflare.InferEnv<typeof createLegacyAuthProxyWorker>
 
 // oxlint-disable-next-line import/no-default-export -- Alchemy loads the Stack default export.
 export default Stack(
@@ -168,7 +134,6 @@ export default Stack(
     const context7Worker = yield* createContext7ProxyWorker
     const monidWorker = yield* createMonidProxyWorker
     const projektorWorker = yield* createProjektorProxyWorker
-    const legacyWorker = yield* createLegacyAuthProxyWorker
     return {
       cloudflareBrowser: {
         workerId: cloudflareBrowserWorker.workerId,
@@ -177,7 +142,6 @@ export default Stack(
       context7: { workerId: context7Worker.workerId, workerName: context7Worker.workerName },
       fatedb: { workerId: fatedbWorker.workerId, workerName: fatedbWorker.workerName },
       github: { workerId: githubWorker.workerId, workerName: githubWorker.workerName },
-      legacy: { workerId: legacyWorker.workerId, workerName: legacyWorker.workerName },
       monid: { workerId: monidWorker.workerId, workerName: monidWorker.workerName },
       projektor: { workerId: projektorWorker.workerId, workerName: projektorWorker.workerName },
     }
