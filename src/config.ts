@@ -5,7 +5,6 @@ import type {
   CloudflareBrowserProxyEnv,
   Context7ProxyEnv,
   GitHubProxyEnv,
-  LegacyAuthProxyEnv,
   MonidProxyEnv,
   ProjektorProxyEnv,
 } from '#alchemy'
@@ -20,7 +19,6 @@ export type CloudflareBrowserConfigEnv = PartialEnv<CloudflareBrowserProxyEnv>
 export type Context7ConfigEnv = PartialEnv<Context7ProxyEnv>
 export type MonidConfigEnv = PartialEnv<MonidProxyEnv>
 export type ProjektorConfigEnv = PartialEnv<ProjektorProxyEnv>
-export type LegacyConfigEnv = PartialEnv<Omit<LegacyAuthProxyEnv, 'FATEDB'>>
 
 const NonEmptyTrimmedString = Schema.Trim.pipe(Schema.decodeTo(Schema.NonEmptyString))
 const NonEmptySecretSchema = Schema.RedactedFromValue(NonEmptyTrimmedString)
