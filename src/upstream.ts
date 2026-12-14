@@ -81,14 +81,18 @@ const buildOutgoingBody = (
   return HttpBody.stream(request.stream)
 }
 
-export const forwardViaHttpClient = ({
-  bodyOverride,
-  headers,
-  request,
-  targetUrl,
-}: ForwardOptions): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError, HttpClient.HttpClient> =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient
+export const makeForwardViaHttpClient: Effect.Effect<
+  (options: ForwardOptions) => Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError>,
+  never,
+  HttpClient.HttpClient
+> = Effect.gen(function* () {
+  const client = yield* HttpClient.HttpClient
+  return Effect.fn('UpstreamTransport.forward')(function* ({
+    bodyOverride,
+    headers,
+    request,
+    targetUrl,
+  }: ForwardOptions) {
     const sanitized = stripHopByHopHeaders(headers)
     const outgoing = HttpClientRequest.make(toHttpMethod(request.method))(targetUrl.toString()).pipe(
       HttpClientRequest.setHeaders(sanitized),
@@ -107,20 +111,17 @@ export const forwardViaHttpClient = ({
       status: upstreamResponse.status,
     })
   })
+})
+
+export const forwardViaHttpClient = (
+  options: ForwardOptions,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError, HttpClient.HttpClient> =>
+  Effect.flatMap(makeForwardViaHttpClient, (forward) => forward(options))
 
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(
     UpstreamTransport,
-    Effect.gen(function* () {
-      const client = yield* HttpClient.HttpClient
-      return {
-        forward: (options) =>
-          forwardViaHttpClient(options).pipe(
-            // oxlint-disable-next-line rules/no-effect-provide -- Adapter closes over HttpClient captured at layer construction.
-            Effect.provideService(HttpClient.HttpClient, client),
-          ),
-      }
-    }),
+    Effect.map(makeForwardViaHttpClient, (forward) => ({ forward })),
   )
 
 const toStringHeaderEntries = (headers: Headers.Headers): [string, string][] =>
