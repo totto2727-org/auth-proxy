@@ -1,0 +1,252 @@
+// Formal specification of hardened auth-proxy-cloudflare-browser, auth-proxy-fatedb,
+// and the three single-token Workers (context7, monid, projektor).
+// Mirrors the post-fix implementation 1-to-1:
+// - src/headers.ts (shared boundary header sanitization policies: RFC 9110 hop-by-hop + Connection nominated,
+//   Cloudflare Access, Cloudflare Gateway/Edge, client auth, origin forwarding)
+// - src/workers/cloudflare-browser-runtime.ts (CLOUDFLARE_ACCOUNT_ID match, assertSafeEncodedPath, crossOriginDirectFetchHeaderPolicy)
+// - src/fatedb-proxy.ts (internalServiceBindingHeaderPolicy before env.FATEDB.fetch)
+// - src/upstream.ts (strict 7-method allowlist returning 405 on unknown methods)
+
+@requirement("REQ-SVC-000", "Hardened Cloudflare Browser, FateDB, and single-token Worker routing, header sanitization, and path containment")
+spec BrowserFateDbSingleToken {
+  enum Phase { Idle, Handled }
+  enum Worker { WBrowser, WFateDb, WContext7, WMonid, WProjektor }
+  enum Host { HBrowser, HFateDb, HContext7, HMonid, HProjektor, HOther }
+  enum BrowserPath {
+    ValidBrowserOwnedAccount,
+    ValidBrowserOtherAccount,
+    EncodedTraversalInBrowser,
+    NonBrowserApiPath
+  }
+  enum MethodKind { StandardMethod, UnknownMethod }
+  enum SecretState { SecretPresent, SecretMissing }
+  enum Outcome { Pending, ForwardedUpstream, Denied403, MethodNotAllowed405, ConfigErr500 }
+
+  state {
+    phase: Phase,
+    worker: Worker,
+    host: Host,
+    browser_path: BrowserPath,
+    method_kind: MethodKind,
+    gw_authed: Bool,
+    secret_state: SecretState,
+    called_next: Bool,
+    upstream_has_client_auth: Bool,
+    upstream_has_client_host: Bool,
+    upstream_has_hop_by_hop: Bool,
+    upstream_has_cf_boundary: Bool,
+    upstream_token_worker: Worker,
+    upstream_method_rewritten_to_get: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    worker = WBrowser
+    host = HBrowser
+    browser_path = ValidBrowserOwnedAccount
+    method_kind = StandardMethod
+    gw_authed = true
+    secret_state = SecretPresent
+    called_next = false
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    upstream_token_worker = WBrowser
+    upstream_method_rewritten_to_get = false
+    outcome = Pending
+  }
+
+  @requirement("REQ-SVC-001", "auth-proxy-cloudflare-browser enforces GatewayAuth, accountId match, safe path, 7-method allowlist, and cross-origin header sanitization")
+  action handle_cloudflare_browser(
+    req_host: Host,
+    bpath: BrowserPath,
+    mkind: MethodKind,
+    authed: Bool,
+    sec: SecretState
+  ) {
+    requires phase == Idle
+    phase = Handled
+    worker = WBrowser
+    host = req_host
+    browser_path = bpath
+    method_kind = mkind
+    gw_authed = authed
+    secret_state = sec
+    called_next = false
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    upstream_token_worker = WBrowser
+    upstream_method_rewritten_to_get = false
+
+    if req_host != HBrowser or not authed or bpath != ValidBrowserOwnedAccount {
+      outcome = Denied403
+    } else {
+      if sec == SecretMissing {
+        outcome = ConfigErr500
+      } else {
+        if mkind == UnknownMethod {
+          outcome = MethodNotAllowed405
+        } else {
+          outcome = ForwardedUpstream
+        }
+      }
+    }
+    ensures phase == Handled
+    ensures not called_next
+  }
+
+  @requirement("REQ-SVC-002", "auth-proxy-fatedb enforces GatewayAuth and strips trust-boundary/hop-by-hop/origin headers via internalServiceBindingHeaderPolicy")
+  action handle_fatedb(
+    req_host: Host,
+    authed: Bool,
+    binding_present: SecretState
+  ) {
+    requires phase == Idle
+    phase = Handled
+    worker = WFateDb
+    host = req_host
+    browser_path = ValidBrowserOwnedAccount
+    method_kind = StandardMethod
+    gw_authed = authed
+    secret_state = binding_present
+    called_next = false
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    upstream_token_worker = WFateDb
+    upstream_method_rewritten_to_get = false
+
+    if req_host != HFateDb or not authed {
+      outcome = Denied403
+    } else {
+      if binding_present == SecretMissing {
+        outcome = ConfigErr500
+      } else {
+        outcome = ForwardedUpstream
+      }
+    }
+    ensures phase == Handled
+    ensures not called_next
+  }
+
+  @requirement("REQ-SVC-003", "Single-token workers enforce GatewayAuth, exact host allowlist, 7-method allowlist, and gatewayNextProxyHeaderPolicy")
+  action handle_single_token_worker(
+    w: Worker,
+    req_host: Host,
+    mkind: MethodKind,
+    authed: Bool,
+    sec: SecretState
+  ) {
+    requires phase == Idle
+    requires w == WContext7 or w == WMonid or w == WProjektor
+    phase = Handled
+    worker = w
+    host = req_host
+    browser_path = ValidBrowserOwnedAccount
+    method_kind = mkind
+    gw_authed = authed
+    secret_state = sec
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    upstream_token_worker = w
+    upstream_method_rewritten_to_get = false
+
+    if not authed or not (
+      (w == WContext7 and req_host == HContext7) or
+      (w == WMonid and req_host == HMonid) or
+      (w == WProjektor and req_host == HProjektor)
+    ) {
+      outcome = Denied403
+      called_next = false
+    } else {
+      if sec == SecretMissing {
+        outcome = ConfigErr500
+        called_next = false
+      } else {
+        if mkind == UnknownMethod {
+          outcome = MethodNotAllowed405
+          called_next = false
+        } else {
+          outcome = ForwardedUpstream
+          called_next = true
+        }
+      }
+    }
+    ensures phase == Handled
+  }
+
+  @requirement("REQ-SVC-004", "Reset request state for next cycle")
+  action finish_request() {
+    requires phase == Handled
+    phase = Idle
+    outcome = Pending
+    called_next = false
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-SVC-SEC-001", "auth-proxy-cloudflare-browser never calls Gateway next()")
+  invariant BrowserNeverCallsNext {
+    (phase == Handled and worker == WBrowser) => not called_next
+  }
+
+  @requirement("REQ-SVC-SEC-002", "All forwarded requests strip client auth, Cloudflare boundary, and hop-by-hop headers")
+  invariant AllProxiesStripBoundaryHeaders {
+    (phase == Handled and outcome == ForwardedUpstream) => (
+      not upstream_has_client_auth and not upstream_has_hop_by_hop and not upstream_has_cf_boundary and
+      ((worker == WBrowser or worker == WFateDb) => not upstream_has_client_host)
+    )
+  }
+
+  @requirement("REQ-SVC-SEC-003", "Cloudflare Browser proxy stays strictly within owned account browser-rendering path without traversal")
+  invariant BrowserPathAndAccountContained {
+    (phase == Handled and worker == WBrowser and outcome == ForwardedUpstream) => (
+      browser_path == ValidBrowserOwnedAccount and gw_authed and secret_state == SecretPresent
+    )
+  }
+
+  @requirement("REQ-SVC-SEC-004", "Unknown HTTP methods are rejected with 405 and never rewritten to GET")
+  invariant NoSilentMethodRewriteToGet {
+    (phase == Handled and outcome == ForwardedUpstream) => (
+      method_kind == StandardMethod and not upstream_method_rewritten_to_get
+    )
+  }
+
+  @requirement("REQ-SVC-SEC-006", "Single-token workers enforce GatewayAuth, exact host allowlist, and secret isolation")
+  invariant SingleTokenHostAndSecretIsolation {
+    (phase == Handled and (worker == WContext7 or worker == WMonid or worker == WProjektor) and outcome == ForwardedUpstream) => (
+      gw_authed and upstream_token_worker == worker and
+      ((worker == WContext7 and host == HContext7) or
+       (worker == WMonid and host == HMonid) or
+       (worker == WProjektor and host == HProjektor))
+    )
+  }
+
+  @requirement("REQ-SVC-SEC-007", "FateDB never forwards unless GatewayAuth succeeded and FATEDB binding is present")
+  invariant FateDbAuthBeforeBinding {
+    (phase == Handled and worker == WFateDb and outcome == ForwardedUpstream) => (
+      host == HFateDb and gw_authed and secret_state == SecretPresent
+    )
+  }
+
+  @requirement("REQ-SVC-001", "Authenticated Cloudflare Browser forwarding is reachable")
+  reachable ReachBrowserForward {
+    phase == Handled and worker == WBrowser and browser_path == ValidBrowserOwnedAccount and outcome == ForwardedUpstream
+  }
+
+  @requirement("REQ-SVC-002", "Authenticated FateDB forwarding is reachable")
+  reachable ReachFateDbForward {
+    phase == Handled and worker == WFateDb and outcome == ForwardedUpstream
+  }
+
+  @requirement("REQ-SVC-003", "Single-token Projektor forwarding is reachable")
+  reachable ReachProjektorForward {
+    phase == Handled and worker == WProjektor and host == HProjektor and outcome == ForwardedUpstream
+  }
+}

@@ -1,9 +1,9 @@
-import { Context, Effect, Layer, Option, Result } from 'effect'
+import { Context, Effect, Layer, Option, Predicate, Result } from 'effect'
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 
 import type { FateDbProxyEnv } from '#alchemy'
 
-import { GatewayAuth } from './gateway-auth.ts'
+import { internalServiceBindingHeaderPolicy, sanitizeWebHeaders } from './headers.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import { makeUpstreamError } from './upstream.ts'
 
@@ -16,13 +16,22 @@ export class FateDbBinding extends Context.Service<FateDbBinding, Option.Option<
 export const makeFateDbBindingLayer = (fatedb: FateDbFetcher | undefined): Layer.Layer<FateDbBinding> =>
   Layer.succeed(FateDbBinding, Option.fromNullishOr(fatedb))
 
+const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
+
+const buildSanitizedFateDbRequest = (source: Request): Request => {
+  const headers = sanitizeWebHeaders(source.headers, internalServiceBindingHeaderPolicy)
+  const body = methodHasBody(source.method) ? (source.body ?? undefined) : undefined
+  const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
+    ? { body, duplex: 'half', headers, method: source.method }
+    : { headers, method: source.method }
+  return new Request(source.url, init)
+}
+
 export const fatedbRoutes = [
   HttpRouter.route(
     '*',
     '/*',
     Effect.gen(function* () {
-      const gatewayAuth = yield* GatewayAuth
-      yield* gatewayAuth.verifyAuthenticated
       const fatedb = yield* FateDbBinding
       if (Option.isNone(fatedb)) {
         return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'FATEDB binding is unavailable' }))
@@ -32,11 +41,12 @@ export const fatedbRoutes = [
       if (Result.isFailure(webRequest)) {
         return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Invalid FateDB request' }))
       }
+      const sanitizedRequest = buildSanitizedFateDbRequest(webRequest.success)
       const response = yield* Effect.tryPromise({
         catch: (cause) =>
           makeUpstreamError.UpstreamFailure({ cause, message: 'FateDB service binding request failed' }),
         try: async () => {
-          const upstream = await fatedb.value.fetch(webRequest.success)
+          const upstream = await fatedb.value.fetch(sanitizedRequest)
           return upstream
         },
       })

@@ -7,13 +7,21 @@ import type { HttpMethod, HttpServerResponse } from 'effect/http'
 import { GitHubAppTokenProvider } from './github-app.ts'
 import { GitHubCredentials } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
-import { classifyGraphQLPayload, extractGraphQLTargetHint } from './graphql.ts'
+import { classifyGraphQLPayload, extractGraphQLTargetHints } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
-import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } from './proxy.ts'
+import {
+  assertSafeEncodedPath,
+  forwardWithInjectedHeader,
+  makeDomainProxyError,
+  resolveTargetUrl,
+  routesForMethods,
+} from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
 const emptyBufferLength = 0
+const zeroCount = 0
+const singleOwnerCount = 1
 const restWriteMethods: HttpMethod.HttpMethod[] = ['POST', 'PUT', 'PATCH', 'DELETE']
 
 const resolveNodeOwnerQuery = `query ResolveNodeOwner($id: ID!) {
@@ -62,6 +70,18 @@ const basicAuthHeader = (token: Redacted.Redacted): string =>
 
 const bearerAuthHeader = (token: Redacted.Redacted): string => `Bearer ${Redacted.value(token)}`
 
+const assertSafeRequestPath: Effect.Effect<void, DomainProxyError, HttpServerRequest.HttpServerRequest> = Effect.gen(
+  function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    const targetUrl = resolveTargetUrl(request)
+    if (Option.isNone(targetUrl)) {
+      yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
+      return
+    }
+    yield* assertSafeEncodedPath(targetUrl.value.pathname)
+  },
+)
+
 const ensureAllowedOwner = (owner: string, reason: string): Effect.Effect<void, DomainProxyError, AuthProxyPolicy> =>
   Effect.gen(function* () {
     const policy = yield* AuthProxyPolicy
@@ -92,7 +112,9 @@ const resolveGraphQLNodeOwner = (
       .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeNodeOwnerResponse), Effect.option)
     const node = Option.isSome(decodedOption) ? decodedOption.value.data?.node : undefined
     const resolved = node?.repository?.owner.login ?? node?.owner?.login ?? node?.login
-    return Predicate.isString(resolved) && !String.isEmpty(resolved) ? Option.some(resolved) : Option.none()
+    return Predicate.isString(resolved) && !String.isEmpty(resolved)
+      ? Option.some(String.toLowerCase(String.trim(resolved)))
+      : Option.none()
   })
 
 const publicReadonlyToken: Effect.Effect<Redacted.Redacted, DomainProxyError, GitHubCredentials> = Effect.gen(
@@ -107,30 +129,44 @@ const resolveGraphQLMutationOwner = (
 ): Effect.Effect<string, DomainProxyError, AuthProxyPolicy | GitHubCredentials | HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const policy = yield* AuthProxyPolicy
-    const hint = yield* extractGraphQLTargetHint(bodyBytes)
-    const resolvedOwner = yield* Match.value(hint).pipe(
-      Match.tagsExhaustive({
-        NodeId: ({ nodeId }) =>
-          Effect.gen(function* () {
-            const readToken = yield* publicReadonlyToken
-            return yield* resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl)
-          }),
-        Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
-        Unknown: () => Effect.succeed(Option.none<string>()),
-      }),
-    )
-    if (Option.isNone(resolvedOwner)) {
+    const hints = yield* extractGraphQLTargetHints(bodyBytes)
+    const owners = new Set<string>(hints.owners)
+
+    if (hints.nodeIds.length > zeroCount) {
+      const readToken = yield* publicReadonlyToken
+      const resolvedNodeOwners = yield* Effect.forEach(hints.nodeIds, (nodeId) =>
+        resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl).pipe(
+          Effect.flatMap((resolved) =>
+            Option.isSome(resolved)
+              ? Effect.succeed(resolved.value)
+              : Effect.fail(
+                  makeDomainProxyError.ProxyForbidden({
+                    reason: 'Could not determine target owner for GitHub GraphQL mutation node',
+                  }),
+                ),
+          ),
+        ),
+      )
+      resolvedNodeOwners.forEach((resolvedOwner) => {
+        owners.add(resolvedOwner)
+      })
+    }
+
+    const uniqueOwners = [...owners]
+    const [singleOwner] = uniqueOwners
+    if (uniqueOwners.length !== singleOwnerCount || Predicate.isNullish(singleOwner)) {
       return yield* Effect.fail(
         makeDomainProxyError.ProxyForbidden({
-          reason: 'Could not determine target owner for GitHub GraphQL mutation',
+          reason:
+            uniqueOwners.length === zeroCount
+              ? 'Could not determine target owner for GitHub GraphQL mutation'
+              : 'GitHub GraphQL mutation targeting multiple owners is blocked',
         }),
       )
     }
-    yield* ensureAllowedOwner(
-      resolvedOwner.value,
-      `GitHub GraphQL mutation to external owner ${resolvedOwner.value} is blocked`,
-    )
-    return resolvedOwner.value
+
+    yield* ensureAllowedOwner(singleOwner, `GitHub GraphQL mutation to external owner ${singleOwner} is blocked`)
+    return singleOwner
   })
 
 /*
@@ -152,6 +188,7 @@ const selectReadTokenForOwner = (
   })
 
 const forwardGitRead = Effect.gen(function* () {
+  yield* assertSafeRequestPath
   const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
@@ -171,6 +208,7 @@ const forwardGitReadForOwner = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
+    yield* assertSafeRequestPath
     const readToken = yield* selectReadTokenForOwner(owner)
     return yield* forwardWithInjectedHeader({
       headerName: 'authorization',
@@ -191,6 +229,7 @@ const forwardGitReceivePack = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
+    yield* assertSafeRequestPath
     yield* ensureAllowedOwner(owner, `git-receive-pack to external owner ${owner} is blocked`)
     const appTokenProvider = yield* GitHubAppTokenProvider
     const appToken = yield* appTokenProvider.getInstallationTokenForOwner(owner)
@@ -201,6 +240,7 @@ const forwardGitReceivePack = (
   })
 
 const forwardRestRead = Effect.gen(function* () {
+  yield* assertSafeRequestPath
   const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
@@ -209,6 +249,7 @@ const forwardRestRead = Effect.gen(function* () {
 })
 
 const forwardRestReadForOwnerPath = Effect.gen(function* () {
+  yield* assertSafeRequestPath
   const { owner } = yield* decodeOwnerPathParams
   const readToken = yield* selectReadTokenForOwner(owner)
   return yield* forwardWithInjectedHeader({
@@ -225,18 +266,20 @@ const selectGraphQLReadToken = (
   GitHubAppTokenProvider | GitHubCredentials | Signature.Signature
 > =>
   Effect.gen(function* () {
-    const hint = yield* extractGraphQLTargetHint(bodyBytes)
+    const hints = yield* extractGraphQLTargetHints(bodyBytes)
     /*
-     * Only an owner named in the variables selects the App token. A node ID is not resolved for reads: the resolver
-     * uses `GH_PUBLIC_READONLY_TOKEN`, which cannot see the private nodes that would need the App token.
+     * Only a query targeting a single explicit owner (without unresolved node IDs or mixed owners) selects the App
+     * token. Cross-owner queries, external owners, and node-ID lookups fall back to `GH_PUBLIC_READONLY_TOKEN`.
      */
-    return yield* Match.value(hint).pipe(
-      Match.tagsExhaustive({
-        NodeId: () => publicReadonlyToken,
-        Owner: ({ owner }) => selectReadTokenForOwner(owner),
-        Unknown: () => publicReadonlyToken,
-      }),
-    )
+    const [singleOwner] = hints.owners
+    if (
+      hints.nodeIds.length === zeroCount &&
+      hints.owners.length === singleOwnerCount &&
+      Predicate.isNotNullish(singleOwner)
+    ) {
+      return yield* selectReadTokenForOwner(singleOwner)
+    }
+    return yield* publicReadonlyToken
   })
 
 const forwardRestWriteForOwner = (
@@ -252,6 +295,7 @@ const forwardRestWriteForOwner = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
+    yield* assertSafeRequestPath
     const request = yield* HttpServerRequest.HttpServerRequest
     yield* ensureAllowedOwner(owner, `Write request to external GitHub path ${request.url} is blocked`)
     const appTokenProvider = yield* GitHubAppTokenProvider
@@ -263,6 +307,7 @@ const forwardRestWriteForOwner = (
   })
 
 const authorizeGraphQL = Effect.gen(function* () {
+  yield* assertSafeRequestPath
   const request = yield* HttpServerRequest.HttpServerRequest
   const rawBuffer = yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength)))
   const bodyBytes = new Uint8Array(rawBuffer)

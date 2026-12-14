@@ -1,39 +1,55 @@
-import { Context, Effect, Layer, Option, Redacted } from 'effect'
+import { Context, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 import { FetchHttpClient, Headers, HttpEffect, HttpRouter, HttpServerRequest } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
+import { CloudflareAccountId, makeCloudflareAccountId } from '#src/cloudflare-account.ts'
 import { makeUpstreamBearerToken, UpstreamBearerToken } from '#src/config.ts'
 import type { CloudflareBrowserConfigEnv } from '#src/config.ts'
-import { GatewayAuth, GatewayAuthDeny } from '#src/gateway-auth.ts'
+import { GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
-import { makeDomainProxyError, resolveTargetUrl } from '#src/proxy.ts'
+import { crossOriginDirectFetchHeaderPolicy, sanitizeEffectHeaders } from '#src/headers.ts'
+import { assertSafeEncodedPath, makeDomainProxyError, resolveTargetUrl } from '#src/proxy.ts'
 import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
 import { forwardViaHttpClient } from '#src/upstream.ts'
 
 const cloudflareApiOrigin = 'https://api.cloudflare.com'
 
-export type CloudflareBrowserProxyRouteServices = GatewayAuth | HttpClient.HttpClient | UpstreamBearerToken
+const AccountPathParams = Schema.Struct({
+  accountId: Schema.NonEmptyString,
+})
+
+const decodeAccountPathParams = HttpRouter.schemaPathParams(AccountPathParams)
+
+export type CloudflareBrowserProxyRouteServices = CloudflareAccountId | HttpClient.HttpClient | UpstreamBearerToken
 
 export const cloudflareBrowserRoutes = [
   HttpRouter.route(
     '*',
     '/client/v4/accounts/:accountId/browser-rendering/*',
     Effect.gen(function* () {
-      const gatewayAuth = yield* GatewayAuth
-      yield* gatewayAuth.verifyAuthenticated
-      const bearerToken = yield* UpstreamBearerToken
-      const token = yield* bearerToken.token
       const request = yield* HttpServerRequest.HttpServerRequest
       const targetUrl = resolveTargetUrl(request)
       if (Option.isNone(targetUrl)) {
         return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
       }
+      yield* assertSafeEncodedPath(targetUrl.value.pathname)
+      const { accountId: requestedAccountId } = yield* decodeAccountPathParams
+      const configuredAccount = yield* CloudflareAccountId
+      const allowedAccountId = yield* configuredAccount.accountId
+      if (String.toLowerCase(requestedAccountId) !== String.toLowerCase(allowedAccountId)) {
+        return yield* Effect.fail(
+          makeDomainProxyError.ProxyForbidden({
+            reason: 'Cloudflare Browser Rendering request accountId does not match configured account',
+          }),
+        )
+      }
+      const bearerToken = yield* UpstreamBearerToken
+      const token = yield* bearerToken.token
       const upstreamUrl = new URL(`${targetUrl.value.pathname}${targetUrl.value.search}`, cloudflareApiOrigin)
-      const withoutAuth = Headers.remove(request.headers, 'authorization')
-      const withoutHost = Headers.remove(withoutAuth, 'host')
-      const headers = Headers.set(withoutHost, 'authorization', `Bearer ${Redacted.value(token)}`)
+      const sanitized = sanitizeEffectHeaders(request.headers, crossOriginDirectFetchHeaderPolicy)
+      const headers = Headers.set(sanitized, 'authorization', `Bearer ${Redacted.value(token)}`)
       return yield* forwardViaHttpClient({
         headers,
         request,
@@ -77,6 +93,8 @@ export const createCloudflareBrowserProxyRuntime = (): AuthProxyRuntime<Cloudfla
       Context.make(
         UpstreamBearerToken,
         makeUpstreamBearerToken(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+      ).pipe(
+        Context.add(CloudflareAccountId, makeCloudflareAccountId(env.CLOUDFLARE_ACCOUNT_ID, 'CLOUDFLARE_ACCOUNT_ID')),
       ),
   )
 }

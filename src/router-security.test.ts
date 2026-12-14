@@ -160,6 +160,7 @@ describe('missing or blank credential rejection', () => {
         const missingContext7 = yield* makeContext7TestHandler({ CONTEXT7_API_KEY: undefined })
         const blankMonid = yield* makeMonidTestHandler({ MONID_API_KEY: '   ' })
         const blankBrowser = yield* makeCloudflareBrowserTestHandler(undefined, {
+          CLOUDFLARE_ACCOUNT_ID: 'acct-1',
           CLOUDFLARE_BROWSER_RUN_TOKEN: '   ',
         })
         const missingGitHubRead = yield* makeGitHubTestHandler(undefined, undefined, {

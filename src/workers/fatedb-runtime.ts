@@ -4,29 +4,25 @@ import { HttpEffect, HttpRouter } from 'effect/http'
 import { FateDbBinding, fatedbRoutes } from '#src/fatedb-proxy.ts'
 import type { FateDbFetcher } from '#src/fatedb-proxy.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
-import type { GatewayAuth } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
 import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
 
-export type FateDbProxyRouteServices = FateDbBinding | GatewayAuth
-
 export interface FateDbProxyRuntimeEnv {
   FATEDB?: FateDbFetcher | undefined
 }
 
-export class FateDbProxyRouter extends Context.Service<
-  FateDbProxyRouter,
-  HostProxyRouterShape<FateDbProxyRouteServices>
->()('auth-proxy/FateDbProxyRouter') {}
+export class FateDbProxyRouter extends Context.Service<FateDbProxyRouter, HostProxyRouterShape<FateDbBinding>>()(
+  'auth-proxy/FateDbProxyRouter',
+) {}
 
 export const FateDbProxyRouterLive: Layer.Layer<FateDbProxyRouter> = Layer.effect(
   FateDbProxyRouter,
   Effect.gen(function* () {
     const fatedbHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))
 
-    return yield* makeHostProxyRouter<FateDbProxyRouteServices>({
+    return yield* makeHostProxyRouter<FateDbBinding>({
       'fatedb-api.totto2727.dev': fatedbHandler,
     })
   }),

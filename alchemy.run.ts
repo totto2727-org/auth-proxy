@@ -61,11 +61,13 @@ const createFateDbProxyWorker = Effect.gen(function* () {
 })
 
 const createCloudflareBrowserProxyWorker = Effect.gen(function* () {
+  const cloudflareAccountId = yield* Config.String('CLOUDFLARE_ACCOUNT_ID')
   const cloudflareBrowserRunToken = yield* bindWorkerSecret('CLOUDFLARE_BROWSER_RUN_TOKEN')
 
   return yield* Cloudflare.Worker('auth-proxy-cloudflare-browser', {
     compatibility: workerCompatibility,
     env: {
+      CLOUDFLARE_ACCOUNT_ID: cloudflareAccountId,
       CLOUDFLARE_BROWSER_RUN_TOKEN: cloudflareBrowserRunToken,
     },
     main: './src/workers/cloudflare-browser.ts',

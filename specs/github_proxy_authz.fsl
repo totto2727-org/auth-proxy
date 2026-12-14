@@ -1,0 +1,342 @@
+// Formal specification of hardened auth-proxy-github authorization, GraphQL AST parsing,
+// Git Smart HTTP routing, encoded path traversal rejection, and GitHub App token caching.
+// Mirrors the post-fix implementation 1-to-1:
+// - src/graphql.ts (official graphql/language AST parser, AST-bound target extraction ignoring decoy variables)
+// - src/github-proxy.ts (assertSafeEncodedPath, single-owner mutation policy, multi-owner read fallback)
+// - src/github-app.ts (GitHubAppTokenProviderLive: appId:owner cache, refreshOnMiss vs trustFreshCache)
+
+@requirement("REQ-GH-000", "Hardened auth-proxy-github routing, GraphQL AST authorization, write isolation, and token cache invariants")
+spec GitHubProxyAuthz {
+  enum Phase { Idle, Evaluated }
+  enum Host { GitHubCom, ApiGitHub, UploadsGitHub }
+  enum OpKind {
+    GitInfoRefsUpload,
+    GitInfoRefsReceive,
+    GitInfoRefsDupService,
+    GitUploadPack,
+    GitReceivePack,
+    RestReadOwner,
+    RestReadGeneric,
+    RestWriteOwner,
+    GraphQLRead,
+    GraphQLMutation,
+    GraphQLMalformed
+  }
+  enum OwnerClass { AllowedInstalled, AllowedUninstalled, External, MixedOwners, UnknownOwner }
+  enum PathForm { CleanPath, EncodedTraversal }
+  enum AppId { AppA, AppB }
+  enum AppHealth { AppHealthy, AppAuthError }
+  enum TokenUsed { NoToken, PublicReadonly, AppTokenAppA, AppTokenAppB }
+  enum Decision { Pending, Forwarded200, Denied403, UpstreamAuthErr502 }
+
+  state {
+    phase: Phase,
+    host: Host,
+    op: OpKind,
+    actual_target: OwnerClass,
+    path_form: PathForm,
+    app_id: AppId,
+    app_health: AppHealth,
+    token_used: TokenUsed,
+    decision: Decision
+  }
+
+  init {
+    phase = Idle
+    host = ApiGitHub
+    op = RestReadGeneric
+    actual_target = External
+    path_form = CleanPath
+    app_id = AppA
+    app_health = AppHealthy
+    token_used = NoToken
+    decision = Pending
+  }
+
+  @requirement("REQ-GH-001", "github.com Git Smart HTTP routes reject encoded traversal and HPP duplicate service and isolate write tokens")
+  action handle_git_request(
+    req_op: OpKind,
+    owner: OwnerClass,
+    p_form: PathForm,
+    aid: AppId,
+    health: AppHealth
+  ) {
+    requires phase == Idle
+    requires req_op == GitInfoRefsUpload or req_op == GitInfoRefsReceive or
+             req_op == GitInfoRefsDupService or req_op == GitUploadPack or req_op == GitReceivePack
+    requires owner == AllowedInstalled or owner == AllowedUninstalled or owner == External
+    phase = Evaluated
+    host = GitHubCom
+    op = req_op
+    actual_target = owner
+    path_form = p_form
+    app_id = aid
+    app_health = health
+
+    if p_form == EncodedTraversal or req_op == GitInfoRefsDupService {
+      decision = Denied403
+      token_used = NoToken
+    } else {
+      if req_op == GitInfoRefsReceive or req_op == GitReceivePack {
+        if owner == External or owner == AllowedUninstalled {
+          decision = Denied403
+          token_used = NoToken
+        } else {
+          if health == AppAuthError {
+            decision = UpstreamAuthErr502
+            token_used = NoToken
+          } else {
+            decision = Forwarded200
+            if aid == AppA {
+              token_used = AppTokenAppA
+            } else {
+              token_used = AppTokenAppB
+            }
+          }
+        }
+      } else {
+        if owner == External {
+          decision = Forwarded200
+          token_used = PublicReadonly
+        } else {
+          if owner == AllowedUninstalled {
+            if health == AppAuthError {
+              decision = UpstreamAuthErr502
+              token_used = NoToken
+            } else {
+              decision = Forwarded200
+              token_used = PublicReadonly
+            }
+          } else {
+            if health == AppAuthError {
+              decision = UpstreamAuthErr502
+              token_used = NoToken
+            } else {
+              decision = Forwarded200
+              if aid == AppA {
+                token_used = AppTokenAppA
+              } else {
+                token_used = AppTokenAppB
+              }
+            }
+          }
+        }
+      }
+    }
+    ensures phase == Evaluated
+  }
+
+  @requirement("REQ-GH-002", "GitHub REST routes reject encoded traversal segments before owner authorization")
+  action handle_rest_request(
+    req_host: Host,
+    req_op: OpKind,
+    owner: OwnerClass,
+    p_form: PathForm,
+    aid: AppId,
+    health: AppHealth
+  ) {
+    requires phase == Idle
+    requires req_host == ApiGitHub or req_host == UploadsGitHub
+    requires req_op == RestReadOwner or req_op == RestReadGeneric or req_op == RestWriteOwner
+    requires owner == AllowedInstalled or owner == AllowedUninstalled or owner == External
+    phase = Evaluated
+    host = req_host
+    op = req_op
+    actual_target = owner
+    path_form = p_form
+    app_id = aid
+    app_health = health
+
+    if p_form == EncodedTraversal {
+      decision = Denied403
+      token_used = NoToken
+    } else {
+      if req_op == RestReadGeneric {
+        decision = Forwarded200
+        token_used = PublicReadonly
+      } else {
+        if req_op == RestReadOwner {
+          if owner == External {
+            decision = Forwarded200
+            token_used = PublicReadonly
+          } else {
+            if owner == AllowedUninstalled {
+              if health == AppAuthError {
+                decision = UpstreamAuthErr502
+                token_used = NoToken
+              } else {
+                decision = Forwarded200
+                token_used = PublicReadonly
+              }
+            } else {
+              if health == AppAuthError {
+                decision = UpstreamAuthErr502
+                token_used = NoToken
+              } else {
+                decision = Forwarded200
+                if aid == AppA {
+                  token_used = AppTokenAppA
+                } else {
+                  token_used = AppTokenAppB
+                }
+              }
+            }
+          }
+        } else {
+          if owner == External or owner == AllowedUninstalled {
+            decision = Denied403
+            token_used = NoToken
+          } else {
+            if health == AppAuthError {
+              decision = UpstreamAuthErr502
+              token_used = NoToken
+            } else {
+              decision = Forwarded200
+              if aid == AppA {
+                token_used = AppTokenAppA
+              } else {
+                token_used = AppTokenAppB
+              }
+            }
+          }
+        }
+      }
+    }
+    ensures phase == Evaluated
+  }
+
+  // Hardened GraphQL AST handler:
+  // - Official graphql/language parser eliminates CR comment smuggling.
+  // - Only AST-referenced arguments/variables determine actual_target (decoy variables are ignored).
+  // - Mutations require a single allowed installed owner (MixedOwners, External, UnknownOwner -> 403).
+  // - Reads use App token only for a single AllowedInstalled owner; MixedOwners/External/UnknownOwner -> PublicReadonly.
+  @requirement("REQ-GH-003", "GraphQL AST classification and single-owner mutation enforcement")
+  action handle_graphql_request(
+    req_op: OpKind,
+    target: OwnerClass,
+    aid: AppId,
+    health: AppHealth
+  ) {
+    requires phase == Idle
+    requires req_op == GraphQLRead or req_op == GraphQLMutation or req_op == GraphQLMalformed
+    requires (req_op == GraphQLMalformed) => (target == UnknownOwner)
+    phase = Evaluated
+    host = ApiGitHub
+    op = req_op
+    actual_target = target
+    path_form = CleanPath
+    app_id = aid
+    app_health = health
+
+    if req_op == GraphQLRead {
+      if target == AllowedInstalled {
+        if health == AppAuthError {
+          decision = UpstreamAuthErr502
+          token_used = NoToken
+        } else {
+          decision = Forwarded200
+          if aid == AppA {
+            token_used = AppTokenAppA
+          } else {
+            token_used = AppTokenAppB
+          }
+        }
+      } else {
+        if target == AllowedUninstalled {
+          if health == AppAuthError {
+            decision = UpstreamAuthErr502
+            token_used = NoToken
+          } else {
+            decision = Forwarded200
+            token_used = PublicReadonly
+          }
+        } else {
+          decision = Forwarded200
+          token_used = PublicReadonly
+        }
+      }
+    } else {
+      // GraphQLMutation or GraphQLMalformed -> must resolve to exactly one AllowedInstalled owner
+      if target == AllowedInstalled {
+        if health == AppAuthError {
+          decision = UpstreamAuthErr502
+          token_used = NoToken
+        } else {
+          decision = Forwarded200
+          if aid == AppA {
+            token_used = AppTokenAppA
+          } else {
+            token_used = AppTokenAppB
+          }
+        }
+      } else {
+        decision = Denied403
+        token_used = NoToken
+      }
+    }
+    ensures phase == Evaluated
+  }
+
+  @requirement("REQ-GH-004", "Reset request state for next cycle")
+  action finish_request() {
+    requires phase == Evaluated
+    phase = Idle
+    decision = Pending
+    token_used = NoToken
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-GH-SEC-001", "Write operations targeting external, mixed, unknown, or uninstalled owners are always rejected with 403")
+  invariant NoUnauthorizedWriteWithToken {
+    (phase == Evaluated and actual_target != AllowedInstalled and
+      (op == GitInfoRefsReceive or op == GitReceivePack or op == RestWriteOwner or op == GraphQLMutation or op == GraphQLMalformed)) => (
+      decision == Denied403 and token_used == NoToken
+    )
+  }
+
+  @requirement("REQ-GH-SEC-002", "Reads targeting external, mixed, or unknown owners never use a GitHub App installation token")
+  invariant NoAppTokenForNonAllowedRead {
+    (phase == Evaluated and (actual_target == External or actual_target == MixedOwners or actual_target == UnknownOwner) and
+      (op == GitInfoRefsUpload or op == GitUploadPack or op == RestReadOwner or op == RestReadGeneric or op == GraphQLRead)) => (
+      token_used != AppTokenAppA and token_used != AppTokenAppB
+    )
+  }
+
+  @requirement("REQ-GH-SEC-003", "Write operations never fall back to GH_PUBLIC_READONLY_TOKEN")
+  invariant WriteNeverUsesPublicReadonlyToken {
+    (phase == Evaluated and
+      (op == GitInfoRefsReceive or op == GitReceivePack or op == RestWriteOwner or op == GraphQLMutation or op == GraphQLMalformed)) => (
+      token_used != PublicReadonly
+    )
+  }
+
+  @requirement("REQ-GH-SEC-004", "Encoded path traversal and duplicate ?service= HPP are always rejected with 403")
+  invariant TraversalAndHppAlwaysRejected {
+    (phase == Evaluated and (path_form == EncodedTraversal or op == GitInfoRefsDupService)) => (
+      decision == Denied403 and token_used == NoToken
+    )
+  }
+
+  @requirement("REQ-GH-SEC-006", "GitHub App token cache strictly isolates tokens by appId")
+  invariant CacheKeyAppIdIsolation {
+    (phase == Evaluated and token_used == AppTokenAppA => app_id == AppA) and
+    (phase == Evaluated and token_used == AppTokenAppB => app_id == AppB)
+  }
+
+  @requirement("REQ-GH-001", "Allowed Git push with App token is reachable")
+  reachable ReachAllowedGitPush {
+    phase == Evaluated and op == GitReceivePack and decision == Forwarded200 and token_used == AppTokenAppA
+  }
+
+  @requirement("REQ-GH-003", "Allowed single-owner GraphQL mutation with App token is reachable")
+  reachable ReachAllowedGraphQLMutation {
+    phase == Evaluated and op == GraphQLMutation and actual_target == AllowedInstalled and
+    decision == Forwarded200 and token_used == AppTokenAppB
+  }
+
+  @requirement("REQ-GH-003", "Cross-owner GraphQL read falls back to public readonly token")
+  reachable ReachCrossOwnerGraphQLRead {
+    phase == Evaluated and op == GraphQLRead and actual_target == MixedOwners and
+    decision == Forwarded200 and token_used == PublicReadonly
+  }
+}

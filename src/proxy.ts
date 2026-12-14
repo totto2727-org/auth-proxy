@@ -1,19 +1,24 @@
-import { Array, Data, Effect, Match, Option } from 'effect'
+import { Array, Data, Effect, Match, Option, String } from 'effect'
 import type { Schema } from 'effect'
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpMethod, HttpServerError } from 'effect/http'
 
+import { gatewayNextProxyHeaderPolicy, sanitizeEffectHeaders } from './headers.ts'
 import {
   httpStatusBadGateway,
   httpStatusBadRequest,
   httpStatusForbidden,
   httpStatusInternalServerError,
+  httpStatusMethodNotAllowed,
 } from './http-status.ts'
 import { UpstreamTransport } from './upstream.ts'
 import type { UpstreamError } from './upstream.ts'
 
 export type DomainProxyError = Data.TaggedEnum<{
   ProxyForbidden: {
+    reason: string
+  }
+  ProxyMethodNotAllowed: {
     reason: string
   }
   ProxyConfigInvalid: {
@@ -28,6 +33,22 @@ export type DomainProxyError = Data.TaggedEnum<{
 export const makeDomainProxyError = Data.taggedEnum<DomainProxyError>()
 
 export type ProxyRouteError = DomainProxyError | UpstreamError | Schema.SchemaError | HttpServerError.HttpServerError
+
+const forbiddenEncodedPathTokens: string[] = ['%2e', '%2f', '%5c', '..']
+
+export const hasForbiddenEncodedPathToken = (pathname: string): boolean => {
+  const lowered = String.toLowerCase(pathname)
+  return Array.some(forbiddenEncodedPathTokens, (token) => String.includes(token)(lowered))
+}
+
+export const assertSafeEncodedPath = (pathname: string): Effect.Effect<void, DomainProxyError> =>
+  hasForbiddenEncodedPathToken(pathname)
+    ? Effect.fail(
+        makeDomainProxyError.ProxyForbidden({
+          reason: 'Path traversal or encoded delimiter sequences are not allowed',
+        }),
+      )
+    : Effect.void
 
 export const errorResponse = (status: number, message: string): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(message, {
@@ -71,8 +92,9 @@ export const forwardWithInjectedHeader = ({
     if (Option.isNone(targetUrl)) {
       return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
     }
+    const sanitized = sanitizeEffectHeaders(request.headers, gatewayNextProxyHeaderPolicy)
     const headersToStrip = stripHeaders ?? [headerName]
-    const cleaned = Array.reduce(headersToStrip, request.headers, (acc, key) => Headers.remove(acc, key))
+    const cleaned = Array.reduce(headersToStrip, sanitized, (acc, key) => Headers.remove(acc, key))
     const headers = Headers.set(cleaned, headerName, headerValue)
     const transport = yield* UpstreamTransport
     return yield* transport.forward({
@@ -104,8 +126,11 @@ export const catchProxyRouteErrors = <R>(
       ProxyConfigInvalid: () =>
         Effect.succeed(errorResponse(httpStatusInternalServerError, 'Proxy configuration error')),
       ProxyForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
+      ProxyMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
       SchemaError: () =>
         Effect.succeed(errorResponse(httpStatusForbidden, 'Request parameters rejected by proxy policy')),
       UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
+      UpstreamForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
+      UpstreamMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
     }),
   )
