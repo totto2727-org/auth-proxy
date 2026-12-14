@@ -3,7 +3,7 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { configProviderLayerFromLegacyEnv } from './config.ts'
+import { makeUpstreamBearerToken, UpstreamBearerToken } from './config.ts'
 import type { LegacyConfigEnv } from './config.ts'
 import { fatedbRoutes, makeFateDbBindingLayer } from './fatedb-proxy.ts'
 import type { FateDbBinding, FateDbFetcher } from './fatedb-proxy.ts'
@@ -13,6 +13,8 @@ import { createGatewayRuntime } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderLive } from './github-app.ts'
 import type { GitHubAppTokenProvider } from './github-app.ts'
+import { makeGitHubCredentialsLayer } from './github-credentials.ts'
+import type { GitHubCredentials } from './github-credentials.ts'
 import { githubApiRoutes, githubDotComRoutes, githubUploadsRoutes } from './github-proxy.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
 import type { AuthProxyPolicy } from './policy.ts'
@@ -34,6 +36,7 @@ type LegacyProxyRouteServices =
   | FateDbBinding
   | GatewayAuth
   | GitHubAppTokenProvider
+  | GitHubCredentials
   | HttpClient.HttpClient
   | Signature.Signature
   | UpstreamTransport
@@ -46,36 +49,60 @@ class LegacyProxyRouter extends Context.Service<LegacyProxyRouter, HostProxyRout
   'auth-proxy/LegacyProxyRouter',
 ) {}
 
-const LegacyProxyRouterLive: Layer.Layer<LegacyProxyRouter> = Layer.effect(
-  LegacyProxyRouter,
-  Effect.gen(function* () {
-    const githubWebHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubDotComRoutes))
-    const githubApiHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubApiRoutes))
-    const githubUploadsHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubUploadsRoutes))
-    const fatedbHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))
-    const cloudflareHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(cloudflareBrowserRoutes))
-    const context7Handler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(context7Routes))
-    const monidHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(monidRoutes))
-    const projektorHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(projektorRoutes))
+const makeLegacyProxyRouterLive = (env: LegacyConfigEnv): Layer.Layer<LegacyProxyRouter> =>
+  Layer.effect(
+    LegacyProxyRouter,
+    Effect.gen(function* () {
+      const githubWebHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubDotComRoutes))
+      const githubApiHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubApiRoutes))
+      const githubUploadsHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(githubUploadsRoutes))
+      const fatedbHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))
+      const cloudflareBase = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(cloudflareBrowserRoutes))
+      const context7Base = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(context7Routes))
+      const monidBase = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(monidRoutes))
+      const projektorBase = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(projektorRoutes))
 
-    return yield* makeHostProxyRouter<LegacyProxyRouteServices>({
-      'api.github.com': githubApiHandler,
-      'api.monid.ai': monidHandler,
-      'browser-api.totto2727.dev': cloudflareHandler,
-      'context7.com': context7Handler,
-      'fatedb-api.totto2727.dev': fatedbHandler,
-      'github.com': githubWebHandler,
-      'mcp.context7.com': context7Handler,
-      'projektor-api.totto2727.dev': projektorHandler,
-      'uploads.github.com': githubUploadsHandler,
-    })
-  }),
-)
+      const cloudflareHandler = cloudflareBase.pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- Temporary legacy router scopes each host to its own typed token.
+        Effect.provideService(
+          UpstreamBearerToken,
+          makeUpstreamBearerToken(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+        ),
+      )
+      const context7Handler = context7Base.pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- Temporary legacy router scopes each host to its own typed token.
+        Effect.provideService(UpstreamBearerToken, makeUpstreamBearerToken(env.CONTEXT7_API_KEY, 'CONTEXT7_API_KEY')),
+      )
+      const monidHandler = monidBase.pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- Temporary legacy router scopes each host to its own typed token.
+        Effect.provideService(UpstreamBearerToken, makeUpstreamBearerToken(env.MONID_API_KEY, 'MONID_API_KEY')),
+      )
+      const projektorHandler = projektorBase.pipe(
+        // oxlint-disable-next-line rules/no-effect-provide -- Temporary legacy router scopes each host to its own typed token.
+        Effect.provideService(
+          UpstreamBearerToken,
+          makeUpstreamBearerToken(env.PROJEKTOR_API_TOKEN, 'PROJEKTOR_API_TOKEN'),
+        ),
+      )
+
+      return yield* makeHostProxyRouter<LegacyProxyRouteServices>({
+        'api.github.com': githubApiHandler,
+        'api.monid.ai': monidHandler,
+        'browser-api.totto2727.dev': cloudflareHandler,
+        'context7.com': context7Handler,
+        'fatedb-api.totto2727.dev': fatedbHandler,
+        'github.com': githubWebHandler,
+        'mcp.context7.com': context7Handler,
+        'projektor-api.totto2727.dev': projektorHandler,
+        'uploads.github.com': githubUploadsHandler,
+      })
+    }),
+  )
 
 const dispatchLegacyProxyRequest = dispatchWithRouter(LegacyProxyRouter)
 
 export const createLegacyProxyRuntime = (env: LegacyProxyRuntimeEnv): AuthProxyRuntime => {
-  const appLayer = LegacyProxyRouterLive.pipe(
+  const appLayer = makeLegacyProxyRouterLive(env).pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
     Layer.provideMerge(GitHubAppTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
@@ -94,8 +121,8 @@ export const createLegacyProxyRuntime = (env: LegacyProxyRuntimeEnv): AuthProxyR
     Layer.provideMerge(AuthProxyPolicyLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Worker env ConfigProvider.
-    Layer.provideMerge(configProviderLayerFromLegacyEnv(env)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides typed GitHubCredentials from Worker env.
+    Layer.provideMerge(makeGitHubCredentialsLayer(env)),
   )
 
   return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchLegacyProxyRequest, appLayer))

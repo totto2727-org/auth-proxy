@@ -1,5 +1,5 @@
-import { Config, ConfigProvider, Schema } from 'effect'
-import type { Layer, Redacted } from 'effect'
+import { Context, Effect, Layer, Predicate, Schema } from 'effect'
+import type { Redacted } from 'effect'
 
 import type {
   CloudflareBrowserProxyEnv,
@@ -10,78 +10,57 @@ import type {
   ProjektorProxyEnv,
 } from '#alchemy'
 
-export const githubSecretNames = ['GH_APP_PRIVATE_KEY', 'GH_PUBLIC_READONLY_TOKEN'] as const
-export type GitHubSecretName = (typeof githubSecretNames)[number]
+import { makeDomainProxyError } from './proxy.ts'
+import type { DomainProxyError } from './proxy.ts'
 
-export const apiTokenSecretNames = [
-  'CLOUDFLARE_BROWSER_RUN_TOKEN',
-  'CONTEXT7_API_KEY',
-  'MONID_API_KEY',
-  'PROJEKTOR_API_TOKEN',
-] as const
-export type ApiTokenSecretName = (typeof apiTokenSecretNames)[number]
+type PartialEnv<T> = { [K in keyof T]?: T[K] | undefined }
 
-export type SecretName = GitHubSecretName | ApiTokenSecretName
+export type GitHubConfigEnv = PartialEnv<GitHubProxyEnv>
+export type CloudflareBrowserConfigEnv = PartialEnv<CloudflareBrowserProxyEnv>
+export type Context7ConfigEnv = PartialEnv<Context7ProxyEnv>
+export type MonidConfigEnv = PartialEnv<MonidProxyEnv>
+export type ProjektorConfigEnv = PartialEnv<ProjektorProxyEnv>
+export type LegacyConfigEnv = PartialEnv<Omit<LegacyAuthProxyEnv, 'FATEDB'>>
 
-export type GitHubConfigEnv = Partial<GitHubProxyEnv>
-export type CloudflareBrowserConfigEnv = Partial<CloudflareBrowserProxyEnv>
-export type Context7ConfigEnv = Partial<Context7ProxyEnv>
-export type MonidConfigEnv = Partial<MonidProxyEnv>
-export type ProjektorConfigEnv = Partial<ProjektorProxyEnv>
-export type LegacyConfigEnv = Partial<Omit<LegacyAuthProxyEnv, 'FATEDB'>>
-
-export const NonEmptyTrimmedString = Schema.Trim.pipe(Schema.decodeTo(Schema.NonEmptyString))
+const NonEmptyTrimmedString = Schema.Trim.pipe(Schema.decodeTo(Schema.NonEmptyString))
 const NonEmptySecretSchema = Schema.RedactedFromValue(NonEmptyTrimmedString)
 
-export const secretConfig = (name: SecretName): Config.Config<Redacted.Redacted> =>
-  Config.schema(NonEmptySecretSchema, name)
+const decodeTrimmedStringEffect = Schema.decodeEffect(NonEmptyTrimmedString)
+const decodeSecretEffect = Schema.decodeEffect(NonEmptySecretSchema)
 
-export const configProviderLayerFromGitHubEnv = (env: GitHubConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      GH_APP_ID: env.GH_APP_ID,
-      GH_APP_PRIVATE_KEY: env.GH_APP_PRIVATE_KEY,
-      GH_PUBLIC_READONLY_TOKEN: env.GH_PUBLIC_READONLY_TOKEN,
-    }),
-  )
+export const decodeNonEmptyString = (
+  value: string | undefined,
+  label: string,
+): Effect.Effect<string, DomainProxyError> =>
+  Predicate.isNullish(value)
+    ? Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: `Missing or blank ${label}` }))
+    : decodeTrimmedStringEffect(value).pipe(
+        Effect.mapError(() => makeDomainProxyError.ProxyConfigInvalid({ reason: `Missing or blank ${label}` })),
+      )
 
-export const configProviderLayerFromCloudflareBrowserEnv = (env: CloudflareBrowserConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      CLOUDFLARE_BROWSER_RUN_TOKEN: env.CLOUDFLARE_BROWSER_RUN_TOKEN,
-    }),
-  )
+export const decodeNonEmptySecret = (
+  value: string | undefined,
+  label: string,
+): Effect.Effect<Redacted.Redacted, DomainProxyError> =>
+  Predicate.isNullish(value)
+    ? Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: `Missing or blank ${label}` }))
+    : decodeSecretEffect(value).pipe(
+        Effect.mapError(() => makeDomainProxyError.ProxyConfigInvalid({ reason: `Missing or blank ${label}` })),
+      )
 
-export const configProviderLayerFromContext7Env = (env: Context7ConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      CONTEXT7_API_KEY: env.CONTEXT7_API_KEY,
-    }),
-  )
+export interface UpstreamBearerTokenShape {
+  token: Effect.Effect<Redacted.Redacted, DomainProxyError>
+}
 
-export const configProviderLayerFromMonidEnv = (env: MonidConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      MONID_API_KEY: env.MONID_API_KEY,
-    }),
-  )
+export class UpstreamBearerToken extends Context.Service<UpstreamBearerToken, UpstreamBearerTokenShape>()(
+  'auth-proxy/UpstreamBearerToken',
+) {}
 
-export const configProviderLayerFromProjektorEnv = (env: ProjektorConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      PROJEKTOR_API_TOKEN: env.PROJEKTOR_API_TOKEN,
-    }),
-  )
+export const makeUpstreamBearerToken = (rawToken: string | undefined, label: string): UpstreamBearerTokenShape => ({
+  token: decodeNonEmptySecret(rawToken, label),
+})
 
-export const configProviderLayerFromLegacyEnv = (env: LegacyConfigEnv): Layer.Layer<never> =>
-  ConfigProvider.layer(
-    ConfigProvider.fromEnvRecord({
-      CLOUDFLARE_BROWSER_RUN_TOKEN: env.CLOUDFLARE_BROWSER_RUN_TOKEN,
-      CONTEXT7_API_KEY: env.CONTEXT7_API_KEY,
-      GH_APP_ID: env.GH_APP_ID,
-      GH_APP_PRIVATE_KEY: env.GH_APP_PRIVATE_KEY,
-      GH_PUBLIC_READONLY_TOKEN: env.GH_PUBLIC_READONLY_TOKEN,
-      MONID_API_KEY: env.MONID_API_KEY,
-      PROJEKTOR_API_TOKEN: env.PROJEKTOR_API_TOKEN,
-    }),
-  )
+export const makeUpstreamBearerTokenLayer = (
+  rawToken: string | undefined,
+  label: string,
+): Layer.Layer<UpstreamBearerToken> => Layer.succeed(UpstreamBearerToken, makeUpstreamBearerToken(rawToken, label))

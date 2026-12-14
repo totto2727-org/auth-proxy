@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Option, Redacted } from 'effect'
 import { FetchHttpClient, Headers, HttpEffect, HttpRouter, HttpServerRequest } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { configProviderLayerFromCloudflareBrowserEnv, secretConfig } from '#src/config.ts'
+import { makeUpstreamBearerTokenLayer, UpstreamBearerToken } from '#src/config.ts'
 import type { CloudflareBrowserConfigEnv } from '#src/config.ts'
 import { GatewayAuth, GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -14,7 +14,7 @@ import { forwardViaHttpClient } from '#src/upstream.ts'
 
 const cloudflareApiOrigin = 'https://api.cloudflare.com'
 
-export type CloudflareBrowserProxyRouteServices = GatewayAuth | HttpClient.HttpClient
+export type CloudflareBrowserProxyRouteServices = GatewayAuth | HttpClient.HttpClient | UpstreamBearerToken
 
 export const cloudflareBrowserRoutes = [
   HttpRouter.route(
@@ -23,7 +23,8 @@ export const cloudflareBrowserRoutes = [
     Effect.gen(function* () {
       const gatewayAuth = yield* GatewayAuth
       yield* gatewayAuth.verifyAuthenticated
-      const token = yield* secretConfig('CLOUDFLARE_BROWSER_RUN_TOKEN')
+      const bearerToken = yield* UpstreamBearerToken
+      const token = yield* bearerToken.token
       const request = yield* HttpServerRequest.HttpServerRequest
       const targetUrl = resolveTargetUrl(request)
       if (Option.isNone(targetUrl)) {
@@ -68,8 +69,8 @@ export const createCloudflareBrowserProxyRuntime = (env: CloudflareBrowserConfig
     Layer.provideMerge(FetchHttpClient.layer),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides Cloudflare Browser Worker env ConfigProvider.
-    Layer.provideMerge(configProviderLayerFromCloudflareBrowserEnv(env)),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides typed Cloudflare Browser token from Worker env.
+    Layer.provideMerge(makeUpstreamBearerTokenLayer(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN')),
   )
 
   return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, appLayer))

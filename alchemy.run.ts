@@ -3,10 +3,8 @@ import { ALCHEMY_DEV, localState, Stack } from 'alchemy'
 import { Config, Effect, Layer } from 'effect'
 import type { Redacted } from 'effect'
 
-import type { SecretName } from './src/config.ts'
-
 // Alchemy binds Redacted<string> values in Worker env as Cloudflare Worker secret_text bindings.
-const bindWorkerSecret = (name: SecretName): Config.Config<Redacted.Redacted> => Config.Redacted(name)
+const bindWorkerSecret = (name: string): Config.Config<Redacted.Redacted> => Config.Redacted(name)
 
 const workerCompatibility = {
   date: '2026-09-25',

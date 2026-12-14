@@ -1,12 +1,11 @@
 import { Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
-import type { Config } from 'effect'
 import type { Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerRequest } from 'effect/http'
 import type { HttpMethod, HttpServerResponse } from 'effect/http'
 
-import { secretConfig } from './config.ts'
 import { GitHubAppTokenProvider } from './github-app.ts'
+import { GitHubCredentials } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { classifyGraphQLPayload, extractGraphQLTargetHint } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
@@ -96,9 +95,16 @@ const resolveGraphQLNodeOwner = (
     return Predicate.isString(resolved) && !String.isEmpty(resolved) ? Option.some(resolved) : Option.none()
   })
 
+const publicReadonlyToken: Effect.Effect<Redacted.Redacted, DomainProxyError, GitHubCredentials> = Effect.gen(
+  function* () {
+    const credentials = yield* GitHubCredentials
+    return yield* credentials.publicReadonlyToken
+  },
+)
+
 const resolveGraphQLMutationOwner = (
   bodyBytes: Uint8Array,
-): Effect.Effect<string, Config.ConfigError | DomainProxyError, AuthProxyPolicy | HttpClient.HttpClient> =>
+): Effect.Effect<string, DomainProxyError, AuthProxyPolicy | GitHubCredentials | HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const policy = yield* AuthProxyPolicy
     const hint = yield* extractGraphQLTargetHint(bodyBytes)
@@ -106,7 +112,7 @@ const resolveGraphQLMutationOwner = (
       Match.tagsExhaustive({
         NodeId: ({ nodeId }) =>
           Effect.gen(function* () {
-            const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
+            const readToken = yield* publicReadonlyToken
             return yield* resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl)
           }),
         Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
@@ -127,10 +133,6 @@ const resolveGraphQLMutationOwner = (
     return resolvedOwner.value
   })
 
-const publicReadonlyToken: Effect.Effect<Redacted.Redacted, Config.ConfigError> = Effect.gen(function* () {
-  return yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
-})
-
 /*
  * Reads use the GitHub App installation token when the owner is allowed and has the App installed, so private
  * repositories of every allowed owner are readable. Other owners (external or without an installation) use
@@ -140,8 +142,8 @@ const selectReadTokenForOwner = (
   owner: string,
 ): Effect.Effect<
   Redacted.Redacted,
-  Config.ConfigError | DomainProxyError,
-  GitHubAppTokenProvider | Signature.Signature
+  DomainProxyError,
+  GitHubAppTokenProvider | GitHubCredentials | Signature.Signature
 > =>
   Effect.gen(function* () {
     const appTokenProvider = yield* GitHubAppTokenProvider
@@ -150,7 +152,7 @@ const selectReadTokenForOwner = (
   })
 
 const forwardGitRead = Effect.gen(function* () {
-  const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
+  const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
     headerValue: basicAuthHeader(readToken),
@@ -161,8 +163,12 @@ const forwardGitReadForOwner = (
   owner: string,
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
-  Config.ConfigError | DomainProxyError | UpstreamError,
-  GitHubAppTokenProvider | HttpServerRequest.HttpServerRequest | Signature.Signature | UpstreamTransport
+  DomainProxyError | UpstreamError,
+  | GitHubAppTokenProvider
+  | GitHubCredentials
+  | HttpServerRequest.HttpServerRequest
+  | Signature.Signature
+  | UpstreamTransport
 > =>
   Effect.gen(function* () {
     const readToken = yield* selectReadTokenForOwner(owner)
@@ -194,7 +200,7 @@ const forwardGitReceivePack = (
   })
 
 const forwardRestRead = Effect.gen(function* () {
-  const readToken = yield* secretConfig('GH_PUBLIC_READONLY_TOKEN')
+  const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
     headerValue: bearerAuthHeader(readToken),
@@ -214,8 +220,8 @@ const selectGraphQLReadToken = (
   bodyBytes: Uint8Array,
 ): Effect.Effect<
   Redacted.Redacted,
-  Config.ConfigError | DomainProxyError,
-  GitHubAppTokenProvider | Signature.Signature
+  DomainProxyError,
+  GitHubAppTokenProvider | GitHubCredentials | Signature.Signature
 > =>
   Effect.gen(function* () {
     const hint = yield* extractGraphQLTargetHint(bodyBytes)

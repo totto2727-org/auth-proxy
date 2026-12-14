@@ -1,7 +1,6 @@
 import {
   Array,
   Clock,
-  Config,
   Context,
   DateTime,
   Effect,
@@ -19,13 +18,13 @@ import { KeyFormat, Signature } from 'effect/crypto'
 import { Base64Url } from 'effect/encoding'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
-import { NonEmptyTrimmedString, secretConfig } from './config.ts'
+import { GitHubCredentials } from './github-credentials.ts'
+import type { GitHubCredentialsShape } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { AuthProxyPolicy } from './policy.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 
-const ghAppIdConfig: Config.Config<string> = Config.schema(NonEmptyTrimmedString, 'GH_APP_ID')
 const jwtIssuedAtSkewSeconds = 60
 const jwtLifetimeSeconds = 540
 const tokenRefreshMarginMillis = 300_000
@@ -160,18 +159,14 @@ const parseExpiresAtMillis = (iso: string): Effect.Effect<number, DomainProxyErr
     : Effect.succeed(DateTime.toEpochMillis(parsed.value))
 }
 
-const signCurrentAppJwt: Effect.Effect<string, DomainProxyError, Signature.Signature> = Effect.gen(function* () {
-  const [appId, privateKey] = yield* Effect.all([ghAppIdConfig, secretConfig('GH_APP_PRIVATE_KEY')]).pipe(
-    Effect.mapError((cause) =>
-      makeDomainProxyError.GitHubAppAuthFailure({
-        cause,
-        message: 'Missing GitHub App configuration',
-      }),
-    ),
-  )
-  const nowMillis = yield* Clock.currentTimeMillis
-  return yield* createGitHubAppJwt(appId, Redacted.value(privateKey), nowMillis)
-})
+const signCurrentAppJwt = (
+  credentials: GitHubCredentialsShape,
+): Effect.Effect<string, DomainProxyError, Signature.Signature> =>
+  Effect.gen(function* () {
+    const [appId, privateKey] = yield* Effect.all([credentials.appId, credentials.appPrivateKey])
+    const nowMillis = yield* Clock.currentTimeMillis
+    return yield* createGitHubAppJwt(appId, Redacted.value(privateKey), nowMillis)
+  })
 
 const githubAppHeaders = (jwt: string): Record<string, string> => ({
   accept: 'application/vnd.github+json',
@@ -183,9 +178,10 @@ const githubAppHeaders = (jwt: string): Record<string, string> => ({
 const fetchInstallationsByOwner = (
   apiBaseUrl: string,
   httpClient: HttpClient.HttpClient,
+  credentials: GitHubCredentialsShape,
 ): Effect.Effect<InstallationsCache, DomainProxyError, Signature.Signature> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt
+    const jwt = yield* signCurrentAppJwt(credentials)
     const request = HttpClientRequest.get(`${apiBaseUrl}/app/installations?per_page=100`).pipe(
       HttpClientRequest.setHeaders(githubAppHeaders(jwt)),
     )
@@ -213,17 +209,19 @@ const fetchInstallationsByOwner = (
 
 interface RequestInstallationTokenInput {
   apiBaseUrl: string
+  credentials: GitHubCredentialsShape
   installationId: number
   httpClient: HttpClient.HttpClient
 }
 
 const requestInstallationToken = ({
   apiBaseUrl,
+  credentials,
   httpClient,
   installationId,
 }: RequestInstallationTokenInput): Effect.Effect<CachedToken, DomainProxyError, Signature.Signature> =>
   Effect.gen(function* () {
-    const jwt = yield* signCurrentAppJwt
+    const jwt = yield* signCurrentAppJwt(credentials)
     const endpoint = `${apiBaseUrl}/app/installations/${installationId}/access_tokens`
     const request = HttpClientRequest.post(endpoint).pipe(HttpClientRequest.setHeaders(githubAppHeaders(jwt)))
     const decoded = yield* httpClient.execute(request).pipe(
@@ -246,12 +244,13 @@ const requestInstallationToken = ({
 export const GitHubAppTokenProviderLive: Layer.Layer<
   GitHubAppTokenProvider,
   never,
-  HttpClient.HttpClient | AuthProxyPolicy
+  HttpClient.HttpClient | AuthProxyPolicy | GitHubCredentials
 > = Layer.effect(
   GitHubAppTokenProvider,
   Effect.gen(function* () {
     const httpClient = yield* HttpClient.HttpClient
     const policy = yield* AuthProxyPolicy
+    const credentials = yield* GitHubCredentials
     const installationsRef = yield* SynchronizedRef.make<Option.Option<InstallationsCache>>(Option.none())
     const tokensRef = yield* SynchronizedRef.make<Record<string, CachedToken>>(Record.empty())
 
@@ -270,7 +269,7 @@ export const GitHubAppTokenProviderLive: Layer.Layer<
               return [cached, current] as const
             }
           }
-          const refreshed = yield* fetchInstallationsByOwner(policy.githubApiBaseUrl, httpClient)
+          const refreshed = yield* fetchInstallationsByOwner(policy.githubApiBaseUrl, httpClient, credentials)
           return [Record.get(refreshed.byOwner, normalizedOwner), Option.some(refreshed)] as const
         }),
       )
@@ -292,6 +291,7 @@ export const GitHubAppTokenProviderLive: Layer.Layer<
           }
           const fresh = yield* requestInstallationToken({
             apiBaseUrl: policy.githubApiBaseUrl,
+            credentials,
             httpClient,
             installationId: installationId.value,
           })

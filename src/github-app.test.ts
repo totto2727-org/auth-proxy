@@ -1,25 +1,12 @@
 import { describe, expect, layer } from '@effect/vitest'
-import {
-  Array,
-  ConfigProvider,
-  Context,
-  DateTime,
-  Duration,
-  Effect,
-  Exit,
-  Layer,
-  Option,
-  Redacted,
-  Ref,
-  Result,
-  String,
-} from 'effect'
+import { Array, Context, DateTime, Duration, Effect, Exit, Layer, Option, Redacted, Ref, Result, String } from 'effect'
 import { Digest, KeyFormat, SecureRandom, Signature } from 'effect/crypto'
 import { Base64Url } from 'effect/encoding'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
+import { makeGitHubCredentialsLayer } from './github-credentials.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
 
 const rsaModulusLength = 2048
@@ -117,12 +104,10 @@ const githubAppTestLayer = Layer.unwrap(
       }),
     )
 
-    const configLayer = ConfigProvider.layer(
-      ConfigProvider.fromEnvRecord({
-        GH_APP_ID: '999',
-        GH_APP_PRIVATE_KEY: privateKeyPem,
-      }),
-    )
+    const credentialsLayer = makeGitHubCredentialsLayer({
+      GH_APP_ID: '999',
+      GH_APP_PRIVATE_KEY: privateKeyPem,
+    })
     const mockHttpClientLayer = Layer.succeed(HttpClient.HttpClient, mockHttpClient)
     const recorderLayer = Layer.succeed(GitHubAppMockRecorder, { installationCalls, tokenCalls })
     return GitHubAppTokenProviderLive.pipe(
@@ -132,8 +117,8 @@ const githubAppTestLayer = Layer.unwrap(
       Layer.provideMerge(mockHttpClientLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides AuthProxyPolicyLive.
       Layer.provideMerge(AuthProxyPolicyLive),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides GitHub App ConfigProvider.
-      Layer.provideMerge(configLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Test layer provides typed GitHubCredentials.
+      Layer.provideMerge(credentialsLayer),
     )
   }),
 ).pipe(

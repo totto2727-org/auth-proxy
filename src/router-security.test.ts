@@ -5,14 +5,17 @@ import {
   appInstallationToken,
   invokeWebHandler,
   makeCloudflareBrowserTestHandler,
+  makeContext7TestHandler,
   makeGitHubTestHandler,
+  makeMonidTestHandler,
 } from '#tests/proxy-harness.ts'
 
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
-import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
+import { httpStatusForbidden, httpStatusInternalServerError, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicy, defaultAuthProxyPolicy } from './policy.ts'
 
 const longRepoNameLength = 100
+const zeroCalls = 0
 
 describe('http router security hardening', () => {
   it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses across split workers', () =>
@@ -119,6 +122,50 @@ describe('auth proxy policy layer override', () => {
           httpStatusOk,
         ])
         expect(forwarded.map((item) => item.authorization)).toStrictEqual([`Bearer ${appInstallationToken}`])
+      }),
+    ),
+  )
+})
+
+describe('missing or blank credential rejection', () => {
+  it.effect('fails with 500 when required secrets or GitHub credentials are missing or blank', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const missingContext7 = yield* makeContext7TestHandler({ CONTEXT7_API_KEY: undefined })
+        const blankMonid = yield* makeMonidTestHandler({ MONID_API_KEY: '   ' })
+        const blankBrowser = yield* makeCloudflareBrowserTestHandler(undefined, {
+          CLOUDFLARE_BROWSER_RUN_TOKEN: '   ',
+        })
+        const missingGitHubRead = yield* makeGitHubTestHandler(undefined, undefined, {
+          GH_PUBLIC_READONLY_TOKEN: '  ',
+        })
+
+        const responses = yield* Effect.all([
+          invokeWebHandler(missingContext7.handler, new Request('https://context7.com/api/v1/search')),
+          invokeWebHandler(blankMonid.handler, new Request('https://api.monid.ai/v1/monitors')),
+          invokeWebHandler(
+            blankBrowser.handler,
+            new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown', {
+              method: 'POST',
+            }),
+          ),
+          invokeWebHandler(missingGitHubRead.handler, new Request('https://github.com/torvalds/linux')),
+        ])
+
+        expect(responses.map((response) => response.status)).toStrictEqual(
+          responses.map(() => httpStatusInternalServerError),
+        )
+        expect({
+          browser: (yield* Ref.get(blankBrowser.captured)).length,
+          context7: (yield* Ref.get(missingContext7.captured)).length,
+          github: (yield* Ref.get(missingGitHubRead.captured)).length,
+          monid: (yield* Ref.get(blankMonid.captured)).length,
+        }).toStrictEqual({
+          browser: zeroCalls,
+          context7: zeroCalls,
+          github: zeroCalls,
+          monid: zeroCalls,
+        })
       }),
     ),
   )
