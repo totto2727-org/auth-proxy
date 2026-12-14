@@ -1,3 +1,4 @@
+import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Ref } from 'effect'
 
@@ -8,14 +9,39 @@ import {
   makeContext7TestHandler,
   makeGitHubTestHandler,
   makeMonidTestHandler,
+  runPromise,
 } from '#tests/proxy-harness.ts'
 
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { httpStatusForbidden, httpStatusInternalServerError, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicy, defaultAuthProxyPolicy } from './policy.ts'
+import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
 
 const longRepoNameLength = 100
 const zeroCalls = 0
+const httpsPort = 443
+const testSourcePort = 50_000
+
+const makeProjektorGatewayContext = (): GatewayMiddlewareContext => ({
+  accountId: 'test-account',
+  devicePosture: async () => {
+    const result = await Promise.resolve({ checks: { passed: [] } })
+    return result
+  },
+  domainCategories: [],
+  dstIp: '1.1.1.1',
+  dstPort: httpsPort,
+  host: 'projektor-api.totto2727.dev',
+  identity: async () => {
+    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
+    return result
+  },
+  networkProtocol: 'tcp',
+  policyId: '00000000-0000-0000-0000-000000000000',
+  srcIp: '10.0.0.1',
+  srcPort: testSourcePort,
+  uri: 'https://projektor-api.totto2727.dev/v1/issues',
+})
 
 describe('http router security hardening', () => {
   it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses across split workers', () =>
@@ -166,6 +192,58 @@ describe('missing or blank credential rejection', () => {
           github: zeroCalls,
           monid: zeroCalls,
         })
+      }),
+    ),
+  )
+})
+
+describe('per-request env isolation', () => {
+  it.effect('does not cache env across requests on a shared static runtime', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const runtime = createProjektorProxyRuntime()
+        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
+        const seenAuths: (string | undefined)[] = []
+        const captureNext: GatewayMiddlewareNext = async (forwarded) => {
+          seenAuths.push(forwarded.headers.get('authorization') ?? undefined)
+          const response = await Promise.resolve(new Response('ok', { status: httpStatusOk }))
+          return response
+        }
+
+        const first = yield* runPromise(async () => {
+          const response = await runtime.handleGateway({
+            context: makeProjektorGatewayContext(),
+            env: { PROJEKTOR_API_TOKEN: 'token-alpha' },
+            next: captureNext,
+            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+          })
+          return response
+        })
+        const second = yield* runPromise(async () => {
+          const response = await runtime.handleGateway({
+            context: makeProjektorGatewayContext(),
+            env: { PROJEKTOR_API_TOKEN: 'token-beta' },
+            next: captureNext,
+            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+          })
+          return response
+        })
+        const thirdMissing = yield* runPromise(async () => {
+          const response = await runtime.handleGateway({
+            context: makeProjektorGatewayContext(),
+            env: { PROJEKTOR_API_TOKEN: undefined },
+            next: captureNext,
+            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+          })
+          return response
+        })
+
+        expect([first.status, second.status, thirdMissing.status]).toStrictEqual([
+          httpStatusOk,
+          httpStatusOk,
+          httpStatusInternalServerError,
+        ])
+        expect(seenAuths).toStrictEqual(['Bearer token-alpha', 'Bearer token-beta'])
       }),
     ),
   )

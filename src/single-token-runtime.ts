@@ -1,7 +1,7 @@
 import { Context, Layer } from 'effect'
 import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 
-import type { UpstreamBearerToken } from './config.ts'
+import { makeUpstreamBearerToken, UpstreamBearerToken } from './config.ts'
 import { createGatewayRuntime } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { authProxyRouterConfig, dispatchWithRouter } from './router.ts'
@@ -18,20 +18,21 @@ export class SingleTokenProxyRouter extends Context.Service<
 
 export const dispatchSingleTokenProxyRequest = dispatchWithRouter(SingleTokenProxyRouter)
 
-export const createSingleTokenProxyRuntime = (
+export const createSingleTokenProxyRuntime = <Env>(
   routerLayer: Layer.Layer<SingleTokenProxyRouter>,
-  bearerTokenLayer: Layer.Layer<UpstreamBearerToken>,
-): AuthProxyRuntime => {
-  const appLayer = routerLayer.pipe(
+  selectToken: (env: Env) => string | undefined,
+  label: string,
+): AuthProxyRuntime<Env> => {
+  const staticAppLayer = routerLayer.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides UpstreamTransportFromHttpClient.
     Layer.provideMerge(UpstreamTransportFromHttpClient),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient.
     Layer.provideMerge(FetchHttpClient.layer),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides typed UpstreamBearerToken.
-    Layer.provideMerge(bearerTokenLayer),
   )
 
-  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchSingleTokenProxyRequest, appLayer))
+  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchSingleTokenProxyRequest, staticAppLayer), (env) =>
+    Context.make(UpstreamBearerToken, makeUpstreamBearerToken(selectToken(env), label)),
+  )
 }

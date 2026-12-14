@@ -1,17 +1,17 @@
-import { Array, Effect, Layer, Match, Option, Predicate, Redacted, Ref, Schema, Stream, String } from 'effect'
+import type { GatewayMiddlewareContext } from '@cloudflare/zt-types'
+import { Array, Context, Effect, Layer, Match, Option, Predicate, Redacted, Ref, Schema, Stream, String } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
-import { makeUpstreamBearerTokenLayer } from '#src/config.ts'
+import { makeUpstreamBearerToken, makeUpstreamBearerTokenLayer, UpstreamBearerToken } from '#src/config.ts'
 import type {
   CloudflareBrowserConfigEnv,
   Context7ConfigEnv,
   GitHubConfigEnv,
   MonidConfigEnv,
   ProjektorConfigEnv,
-  UpstreamBearerToken,
 } from '#src/config.ts'
 import { GatewayAuth, GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -37,6 +37,31 @@ import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 
 // Shared test harness for the 6 split proxy Worker tests. It is imported only by `*.test.ts` files.
 const emptyBufferLength = 0
+const httpsPort = 443
+const testSourcePort = 50_000
+
+export const makeTestGatewayContext = (
+  identityFn: GatewayMiddlewareContext['identity'] = async () => {
+    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
+    return result
+  },
+): GatewayMiddlewareContext => ({
+  accountId: 'test-account',
+  devicePosture: async () => {
+    const result = await Promise.resolve({ checks: { passed: [] } })
+    return result
+  },
+  domainCategories: [],
+  dstIp: '1.1.1.1',
+  dstPort: httpsPort,
+  host: 'fatedb-api.totto2727.dev',
+  identity: identityFn,
+  networkProtocol: 'tcp',
+  policyId: '00000000-0000-0000-0000-000000000000',
+  srcIp: '10.0.0.1',
+  srcPort: testSourcePort,
+  uri: 'https://fatedb-api.totto2727.dev/api/graphs',
+})
 
 export const githubTestEnv: GitHubConfigEnv = {
   GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
@@ -241,14 +266,17 @@ export const makeCloudflareBrowserTestHandler = (
   gatewayAuthLayer: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, { verifyAuthenticated: Effect.void }),
   env: CloudflareBrowserConfigEnv = cloudflareBrowserTestEnv,
 ): Effect.Effect<
-  { captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler; runtime: AuthProxyRuntime },
+  {
+    captured: Ref.Ref<CapturedForward[]>
+    handler: WebRequestHandler
+    runtime: AuthProxyRuntime<CloudflareBrowserConfigEnv>
+  },
   never,
   Scope.Scope
 > =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const capturingClientLayer = Layer.succeed(HttpClient.HttpClient, makeCapturingHttpClient(captured))
-    const tokenLayer = makeUpstreamBearerTokenLayer(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN')
     const testLayer = CloudflareBrowserProxyRouterLive.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuth layer.
       Layer.provideMerge(gatewayAuthLayer),
@@ -256,18 +284,32 @@ export const makeCloudflareBrowserTestHandler = (
       Layer.provideMerge(capturingClientLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
       Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides typed Cloudflare Browser token.
-      Layer.provideMerge(tokenLayer),
     )
     const webHandler = HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, testLayer)
-    const runtime = createGatewayRuntime(webHandler)
+    const runtime = createGatewayRuntime(webHandler, (requestEnv: CloudflareBrowserConfigEnv) =>
+      Context.make(
+        UpstreamBearerToken,
+        makeUpstreamBearerToken(requestEnv.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+      ),
+    )
     yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
-    return { captured, handler: runtime.handleFetch, runtime }
+    return {
+      captured,
+      handler: async (request) => {
+        const response = await runtime.handleFetch(request, env)
+        return response
+      },
+      runtime,
+    }
   })
 
 export const makeCloudflareBrowserGatewayTestRuntime = (
   env: CloudflareBrowserConfigEnv = cloudflareBrowserTestEnv,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; runtime: AuthProxyRuntime }, never, Scope.Scope> =>
+): Effect.Effect<
+  { captured: Ref.Ref<CapturedForward[]>; runtime: AuthProxyRuntime<CloudflareBrowserConfigEnv> },
+  never,
+  Scope.Scope
+> =>
   makeCloudflareBrowserTestHandler(GatewayAuthDeny, env).pipe(
     Effect.map(({ captured, runtime }) => ({ captured, runtime })),
   )

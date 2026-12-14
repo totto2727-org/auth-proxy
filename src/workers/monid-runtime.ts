@@ -2,7 +2,6 @@ import { Effect, Layer } from 'effect'
 import { HttpRouter } from 'effect/http'
 
 import { injectBearerToken } from '#src/api-token-proxy.ts'
-import { makeUpstreamBearerTokenLayer } from '#src/config.ts'
 import type { MonidConfigEnv } from '#src/config.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
 import { makeHostProxyRouter } from '#src/router.ts'
@@ -22,5 +21,5 @@ export const MonidProxyRouterLive: Layer.Layer<SingleTokenProxyRouter> = Layer.e
   }),
 )
 
-export const createMonidProxyRuntime = (env: MonidConfigEnv): AuthProxyRuntime =>
-  createSingleTokenProxyRuntime(MonidProxyRouterLive, makeUpstreamBearerTokenLayer(env.MONID_API_KEY, 'MONID_API_KEY'))
+export const createMonidProxyRuntime = (): AuthProxyRuntime<MonidConfigEnv> =>
+  createSingleTokenProxyRuntime(MonidProxyRouterLive, (env) => env.MONID_API_KEY, 'MONID_API_KEY')

@@ -3,6 +3,7 @@ import { describe, expect, it } from '@effect/vitest'
 import { Data, Effect, Option, Ref } from 'effect'
 
 import {
+  cloudflareBrowserTestEnv,
   expectedBasic,
   invokeWebHandler,
   makeCloudflareBrowserGatewayTestRuntime,
@@ -11,6 +12,7 @@ import {
   makeGitHubTestHandler,
   makeMonidTestHandler,
   makeProjektorTestHandler,
+  makeTestGatewayContext,
   projektorTestEnv,
   runPromise,
 } from '#tests/proxy-harness.ts'
@@ -21,48 +23,41 @@ import { createFateDbProxyRuntime } from './workers/fatedb-runtime.ts'
 import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
 
 const firstIndex = 0
-const httpsPort = 443
-const testSourcePort = 50_000
 const zeroCalls = 0
 const singleCall = 1
-
-const makeGatewayContext = (
-  identityFn: GatewayMiddlewareContext['identity'] = async () => {
-    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
-    return result
-  },
-): GatewayMiddlewareContext => ({
-  accountId: 'test-account',
-  devicePosture: async () => {
-    const result = await Promise.resolve({ checks: { passed: [] } })
-    return result
-  },
-  domainCategories: [],
-  dstIp: '1.1.1.1',
-  dstPort: httpsPort,
-  host: 'fatedb-api.totto2727.dev',
-  identity: identityFn,
-  networkProtocol: 'tcp',
-  policyId: '00000000-0000-0000-0000-000000000000',
-  srcIp: '10.0.0.1',
-  srcPort: testSourcePort,
-  uri: 'https://fatedb-api.totto2727.dev/api/graphs',
-})
 
 class TestIdentityLookupError extends Data.TaggedError('TestIdentityLookupError')<{
   message: string
 }> {}
 
-interface InvokeGatewayInput {
+interface InvokeGatewayInput<Env> {
   context?: GatewayMiddlewareContext | undefined
+  env: Env
   next: GatewayMiddlewareNext
   request: Request
-  runtime: AuthProxyRuntime
+  runtime: AuthProxyRuntime<Env>
 }
 
-const invokeGateway = ({ context, next, request, runtime }: InvokeGatewayInput): Effect.Effect<Response> =>
+const invokeGateway = <Env>({
+  context,
+  env,
+  next,
+  request,
+  runtime,
+}: InvokeGatewayInput<Env>): Effect.Effect<Response> =>
   runPromise(async () => {
-    const response = await runtime.handleGateway(request, context ?? makeGatewayContext(), next)
+    const response = await runtime.handleGateway({
+      context: context ?? makeTestGatewayContext(),
+      env,
+      next,
+      request,
+    })
+    return response
+  })
+
+const invokeRuntimeFetch = <Env>(runtime: AuthProxyRuntime<Env>, request: Request, env: Env): Effect.Effect<Response> =>
+  runPromise(async () => {
+    const response = await runtime.handleFetch(request, env)
     return response
   })
 
@@ -164,7 +159,7 @@ describe('gateway middleware streaming', () => {
         const chunkPayload = 'streaming-projektor-request'
         const responsePayload = 'streaming-projektor-response'
 
-        const runtime = createProjektorProxyRuntime(projektorTestEnv)
+        const runtime = createProjektorProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
         const request = new Request('https://projektor-api.totto2727.dev/v1/issues', {
@@ -174,6 +169,7 @@ describe('gateway middleware streaming', () => {
         })
 
         const response = yield* invokeGateway({
+          env: projektorTestEnv,
           next: async (forwardedRequest) => {
             capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
             capturedNext.bodyText = await forwardedRequest.text()
@@ -439,24 +435,31 @@ describe('auth-proxy-cloudflare-browser worker', () => {
             return response
           }
 
-          const directFetchRes = yield* invokeWebHandler(runtime.handleFetch, makeBrowserMarkdownRequest())
+          const directFetchRes = yield* invokeRuntimeFetch(
+            runtime,
+            makeBrowserMarkdownRequest(),
+            cloudflareBrowserTestEnv,
+          )
           const unauthGatewayRes = yield* invokeGateway({
-            context: makeGatewayContext(async () => {
+            context: makeTestGatewayContext(async () => {
               const none = await Promise.resolve(Option.getOrNull(Option.none()))
               return none
             }),
+            env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),
             runtime,
           })
           const blockedPathRes = yield* invokeGateway({
-            context: makeGatewayContext(),
+            context: makeTestGatewayContext(),
+            env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: new Request('https://browser-api.totto2727.dev/client/v4/user/tokens/verify', { method: 'GET' }),
             runtime,
           })
           const allowedRes = yield* invokeGateway({
-            context: makeGatewayContext(),
+            context: makeTestGatewayContext(),
+            env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),
             runtime,
@@ -492,7 +495,7 @@ describe('auth-proxy-fatedb worker', () => {
       Effect.scoped(
         Effect.gen(function* () {
           const captured: { authorization: string | undefined; bodyText: string; method: string; url: string }[] = []
-          const runtime = createFateDbProxyRuntime({
+          const fatedbEnv = {
             FATEDB: {
               fetch: async (forwarded: Request): Promise<Response> => {
                 const bodyText = await forwarded.text()
@@ -505,34 +508,39 @@ describe('auth-proxy-fatedb worker', () => {
                 return new Response('fatedb-response', { status: httpStatusOk })
               },
             },
-          })
+          }
+          const runtime = createFateDbProxyRuntime()
           yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
-          const health = yield* invokeWebHandler(
-            runtime.handleFetch,
+          const health = yield* invokeRuntimeFetch(
+            runtime,
             new Request('https://auth-proxy-fatedb.internal/_health'),
+            fatedbEnv,
           )
-          const directFetchRes = yield* invokeWebHandler(runtime.handleFetch, makeFateDbRequest())
+          const directFetchRes = yield* invokeRuntimeFetch(runtime, makeFateDbRequest(), fatedbEnv)
           const unauthenticatedGatewayRes = yield* invokeGateway({
-            context: makeGatewayContext(async () => {
+            context: makeTestGatewayContext(async () => {
               const none = await Promise.resolve(Option.getOrNull(Option.none()))
               return none
             }),
+            env: fatedbEnv,
             next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
           const failedIdentityGatewayRes = yield* invokeGateway({
-            context: makeGatewayContext(async () => {
+            context: makeTestGatewayContext(async () => {
               await Promise.resolve()
               throw new TestIdentityLookupError({ message: 'identity lookup failed' })
             }),
+            env: fatedbEnv,
             next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
           const otherHostGatewayRes = yield* invokeGateway({
-            context: makeGatewayContext(),
+            context: makeTestGatewayContext(),
+            env: fatedbEnv,
             next: unusedGatewayNext,
             request: new Request('https://github.com/totto2727-org/auth-proxy'),
             runtime,
@@ -540,7 +548,8 @@ describe('auth-proxy-fatedb worker', () => {
           const countBeforeAuth = captured.length
 
           const authenticatedGatewayRes = yield* invokeGateway({
-            context: makeGatewayContext(),
+            context: makeTestGatewayContext(),
+            env: fatedbEnv,
             next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,

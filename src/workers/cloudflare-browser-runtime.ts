@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Option, Redacted } from 'effect'
 import { FetchHttpClient, Headers, HttpEffect, HttpRouter, HttpServerRequest } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { makeUpstreamBearerTokenLayer, UpstreamBearerToken } from '#src/config.ts'
+import { makeUpstreamBearerToken, UpstreamBearerToken } from '#src/config.ts'
 import type { CloudflareBrowserConfigEnv } from '#src/config.ts'
 import { GatewayAuth, GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -61,17 +61,22 @@ export const CloudflareBrowserProxyRouterLive: Layer.Layer<CloudflareBrowserProx
 
 export const dispatchCloudflareBrowserProxyRequest = dispatchWithRouter(CloudflareBrowserProxyRouter)
 
-export const createCloudflareBrowserProxyRuntime = (env: CloudflareBrowserConfigEnv): AuthProxyRuntime => {
-  const appLayer = CloudflareBrowserProxyRouterLive.pipe(
+export const createCloudflareBrowserProxyRuntime = (): AuthProxyRuntime<CloudflareBrowserConfigEnv> => {
+  const staticAppLayer = CloudflareBrowserProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient for direct api.cloudflare.com egress.
     Layer.provideMerge(FetchHttpClient.layer),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides typed Cloudflare Browser token from Worker env.
-    Layer.provideMerge(makeUpstreamBearerTokenLayer(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN')),
   )
 
-  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, appLayer))
+  return createGatewayRuntime(
+    HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, staticAppLayer),
+    (env) =>
+      Context.make(
+        UpstreamBearerToken,
+        makeUpstreamBearerToken(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+      ),
+  )
 }

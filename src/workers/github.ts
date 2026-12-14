@@ -2,11 +2,11 @@ import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflar
 import { WorkerEntrypoint } from 'cloudflare:workers'
 
 import type { GitHubProxyEnv } from '#alchemy'
-import { makeIsolateRuntimeCache } from '#src/gateway-middleware.ts'
 
 import { createGitHubProxyRuntime } from './github-runtime.ts'
 
-const getRuntime = makeIsolateRuntimeCache(createGitHubProxyRuntime)
+// Static isolate-level runtime: compiles the router once and injects per-request env without caching env.
+const runtime = createGitHubProxyRuntime()
 
 // Cloudflare Gateway Forward invokes the named GatewayMiddleware WorkerEntrypoint class directly.
 export class GatewayMiddleware extends WorkerEntrypoint<GitHubProxyEnv> {
@@ -15,14 +15,14 @@ export class GatewayMiddleware extends WorkerEntrypoint<GitHubProxyEnv> {
     context: GatewayMiddlewareContext,
     next: GatewayMiddlewareNext,
   ): Promise<Response> {
-    const response = await getRuntime(this.env).handleGateway(request, context, next)
+    const response = await runtime.handleGateway({ context, env: this.env, next, request })
     return response
   }
 }
 
 const workerHandler = {
   async fetch(request: Request, env: GitHubProxyEnv): Promise<Response> {
-    const response = await getRuntime(env).handleFetch(request)
+    const response = await runtime.handleFetch(request, env)
     return response
   },
 }

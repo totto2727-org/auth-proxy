@@ -2,11 +2,11 @@ import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflar
 import { WorkerEntrypoint } from 'cloudflare:workers'
 
 import type { ProjektorProxyEnv } from '#alchemy'
-import { makeIsolateRuntimeCache } from '#src/gateway-middleware.ts'
 
 import { createProjektorProxyRuntime } from './projektor-runtime.ts'
 
-const getRuntime = makeIsolateRuntimeCache(createProjektorProxyRuntime)
+// Static isolate-level runtime: compiles the router once and injects per-request env without caching env.
+const runtime = createProjektorProxyRuntime()
 
 // Cloudflare Gateway Forward invokes the named GatewayMiddleware WorkerEntrypoint class directly.
 export class GatewayMiddleware extends WorkerEntrypoint<ProjektorProxyEnv> {
@@ -15,14 +15,14 @@ export class GatewayMiddleware extends WorkerEntrypoint<ProjektorProxyEnv> {
     context: GatewayMiddlewareContext,
     next: GatewayMiddlewareNext,
   ): Promise<Response> {
-    const response = await getRuntime(this.env).handleGateway(request, context, next)
+    const response = await runtime.handleGateway({ context, env: this.env, next, request })
     return response
   }
 }
 
 const workerHandler = {
   async fetch(request: Request, env: ProjektorProxyEnv): Promise<Response> {
-    const response = await getRuntime(env).handleFetch(request)
+    const response = await runtime.handleFetch(request, env)
     return response
   },
 }
