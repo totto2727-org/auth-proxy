@@ -3,8 +3,6 @@ import { Effect, Match } from 'effect'
 
 import { classifyGraphQLDocument, classifyGraphQLPayload } from './graphql.ts'
 
-const textEncoder = new TextEncoder()
-
 const isPureReadQuery = (result: ReturnType<typeof classifyGraphQLDocument>): boolean =>
   Match.value(result).pipe(
     Match.tag('PureReadQuery', () => true),
@@ -71,10 +69,8 @@ describe('graphql classification', () => {
 
   it.effect('routes mutations, subscriptions, and malformed payloads to GitHub App token', () =>
     Effect.gen(function* () {
-      const invalidJson = yield* classifyGraphQLPayload(textEncoder.encode('{broken'))
-      const validQuery = yield* classifyGraphQLPayload(
-        textEncoder.encode(JSON.stringify({ query: '{ viewer { login } }' })),
-      )
+      const invalidJson = yield* classifyGraphQLPayload('{broken')
+      const validQuery = yield* classifyGraphQLPayload(JSON.stringify({ query: '{ viewer { login } }' }))
 
       expect(
         isPureReadQuery(classifyGraphQLDocument('mutation { createIssue(input: { repositoryId: "1" }) { id } }')),

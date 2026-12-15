@@ -26,8 +26,6 @@ const emptyHints: GraphQLTargetHints = {
   owners: [],
 }
 
-const textDecoder = new TextDecoder()
-
 const VariablesRecord = Schema.Record(Schema.String, Schema.Unknown)
 const GraphQLRequestBody = Schema.Struct({
   operationName: Schema.optional(Schema.NullOr(Schema.String)),
@@ -209,8 +207,8 @@ const collectFromSelectionSet = (selectionSet: SelectionSetNode, ctx: HintContex
   })
 }
 
-export const extractGraphQLTargetHints = (bodyBytes: Uint8Array): Effect.Effect<GraphQLTargetHints> =>
-  decodeGraphQLJson(textDecoder.decode(bodyBytes)).pipe(
+export const extractGraphQLTargetHints = (bodyText: string): Effect.Effect<GraphQLTargetHints> =>
+  decodeGraphQLJson(bodyText).pipe(
     Effect.map((decoded) => {
       const document = parseGraphQLDocument(decoded.query)
       if (Option.isNone(document)) {
@@ -237,8 +235,8 @@ export const extractGraphQLTargetHints = (bodyBytes: Uint8Array): Effect.Effect<
     Effect.orElseSucceed(() => emptyHints),
   )
 
-export const classifyGraphQLPayload = (bodyBytes: Uint8Array): Effect.Effect<GraphQLClassification> =>
-  decodeGraphQLJson(textDecoder.decode(bodyBytes)).pipe(
+export const classifyGraphQLPayload = (bodyText: string): Effect.Effect<GraphQLClassification> =>
+  decodeGraphQLJson(bodyText).pipe(
     Effect.map((decoded) => classifyGraphQLDocument(decoded.query, decoded.operationName)),
     Effect.orElseSucceed(() => makeGraphQLClassification.RequiresAppToken({ reason: 'Invalid GraphQL JSON payload' })),
   )

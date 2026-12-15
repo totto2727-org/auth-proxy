@@ -57,11 +57,9 @@ export interface ForwardWithHeaderInput {
   headerName: string
   headerValue: string
   stripHeaders?: string[] | undefined
-  bodyOverride?: Uint8Array | undefined
 }
 
 export const forwardWithInjectedHeader = ({
-  bodyOverride,
   headerName,
   headerValue,
   stripHeaders,
@@ -82,7 +80,6 @@ export const forwardWithInjectedHeader = ({
     const headers = Headers.set(cleaned, headerName, headerValue)
     const transport = yield* UpstreamTransport
     return yield* transport.forward({
-      bodyOverride,
       headers,
       request,
       targetUrl: targetUrl.value,

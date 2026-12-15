@@ -104,11 +104,11 @@ const publicReadonlyToken: Effect.Effect<Redacted.Redacted, DomainProxyError, Gi
 )
 
 const resolveGraphQLMutationOwner = (
-  bodyBytes: Uint8Array,
+  bodyText: string,
 ): Effect.Effect<string, DomainProxyError, AuthProxyPolicy | GitHubCredentials | HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const policy = yield* AuthProxyPolicy
-    const hints = yield* extractGraphQLTargetHints(bodyBytes)
+    const hints = yield* extractGraphQLTargetHints(bodyText)
     const owners = new Set<string>(hints.owners)
 
     if (Array.isReadonlyArrayNonEmpty(hints.nodeIds)) {
@@ -236,14 +236,14 @@ const forwardRestReadForOwnerPath = Effect.gen(function* () {
 })
 
 const selectGraphQLReadToken = (
-  bodyBytes: Uint8Array,
+  bodyText: string,
 ): Effect.Effect<
   Redacted.Redacted,
   DomainProxyError,
   GitHubAppTokenProvider | GitHubCredentials | Signature.Signature
 > =>
   Effect.gen(function* () {
-    const hints = yield* extractGraphQLTargetHints(bodyBytes)
+    const hints = yield* extractGraphQLTargetHints(bodyText)
     /*
      * Only a query targeting a single explicit owner (without unresolved node IDs or mixed owners) selects the App
      * token. Cross-owner queries, external owners, and node-ID lookups fall back to `GH_PUBLIC_READONLY_TOKEN`.
@@ -284,24 +284,20 @@ const forwardRestWriteForOwner = (
 
 const authorizeGraphQL = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest
-  const bodyBytes = yield* request.arrayBuffer.pipe(
-    Effect.map((buffer) => new Uint8Array(buffer)),
-    Effect.orElseSucceed(() => new Uint8Array()),
-  )
-  const classification = yield* classifyGraphQLPayload(bodyBytes)
+  const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => ''))
+  const classification = yield* classifyGraphQLPayload(bodyText)
   const token = yield* Match.value(classification).pipe(
     Match.tagsExhaustive({
-      PureReadQuery: () => selectGraphQLReadToken(bodyBytes),
+      PureReadQuery: () => selectGraphQLReadToken(bodyText),
       RequiresAppToken: () =>
         Effect.gen(function* () {
-          const owner = yield* resolveGraphQLMutationOwner(bodyBytes)
+          const owner = yield* resolveGraphQLMutationOwner(bodyText)
           const appTokenProvider = yield* GitHubAppTokenProvider
           return yield* appTokenProvider.getInstallationTokenForOwner(owner)
         }),
     }),
   )
   return yield* forwardWithInjectedHeader({
-    bodyOverride: bodyBytes,
     headerName: 'authorization',
     headerValue: bearerAuthHeader(token),
   })

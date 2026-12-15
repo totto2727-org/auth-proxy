@@ -37,7 +37,6 @@ import { MonidProxyRouterLive } from '#src/workers/monid-runtime.ts'
 import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 
 // Shared test harness for the 6 split proxy Worker tests. It is imported only by `*.test.ts` files.
-const emptyBufferLength = 0
 const httpsPort = 443
 const testSourcePort = 50_000
 
@@ -178,16 +177,12 @@ export const makeInstalledOwnersAppTokenLayer = (
 
 const makeCapturingTransportLayer = (captured: Ref.Ref<CapturedForward[]>): Layer.Layer<UpstreamTransport> =>
   Layer.succeed(UpstreamTransport, {
-    forward: ({ bodyOverride, headers, request, targetUrl }) =>
+    forward: ({ headers, request, targetUrl }) =>
       Effect.gen(function* () {
-        const bodyBytes =
-          bodyOverride ??
-          new Uint8Array(
-            yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
-          )
+        const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => ''))
         const entry: CapturedForward = {
           authorization: headers['authorization'],
-          bodyText: new TextDecoder().decode(bodyBytes),
+          bodyText,
           method: request.method,
           url: targetUrl.toString(),
         }
