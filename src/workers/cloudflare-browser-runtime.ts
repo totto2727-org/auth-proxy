@@ -1,5 +1,5 @@
 import { Context, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
-import { FetchHttpClient, Headers, HttpEffect, HttpRouter, HttpServerRequest } from 'effect/http'
+import { FetchHttpClient, Headers, HttpEffect, HttpMiddleware, HttpRouter, HttpServerRequest } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
 import { CloudflareAccountId, makeCloudflareAccountId } from '#src/cloudflare-account.ts'
@@ -24,37 +24,45 @@ const decodeAccountPathParams = HttpRouter.schemaPathParams(AccountPathParams)
 
 export type CloudflareBrowserProxyRouteServices = CloudflareAccountId | HttpClient.HttpClient | UpstreamBearerToken
 
+const requireCloudflareAccountMiddleware = HttpMiddleware.make((app) =>
+  Effect.gen(function* () {
+    const { accountId: requestedAccountId } = yield* decodeAccountPathParams
+    const configuredAccount = yield* CloudflareAccountId
+    const allowedAccountId = yield* configuredAccount.accountId
+    if (String.toLowerCase(requestedAccountId) !== String.toLowerCase(allowedAccountId)) {
+      yield* Effect.fail(
+        makeDomainProxyError.ProxyForbidden({
+          reason: 'Cloudflare Browser Rendering request accountId does not match configured account',
+        }),
+      )
+    }
+    return yield* app
+  }),
+)
+
+const forwardCloudflareBrowserRequest = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest
+  const targetUrl = resolveTargetUrl(request)
+  if (Option.isNone(targetUrl)) {
+    return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
+  }
+  const bearerToken = yield* UpstreamBearerToken
+  const token = yield* bearerToken.token
+  const upstreamUrl = new URL(`${targetUrl.value.pathname}${targetUrl.value.search}`, cloudflareApiOrigin)
+  const sanitized = sanitizeHeaders(request.headers, crossOriginDirectFetchHeaderPolicy)
+  const headers = Headers.set(sanitized, 'authorization', `Bearer ${Redacted.value(token)}`)
+  return yield* forwardViaHttpClient({
+    headers,
+    request,
+    targetUrl: upstreamUrl,
+  })
+})
+
 export const cloudflareBrowserRoutes = [
   HttpRouter.route(
     '*',
     '/client/v4/accounts/:accountId/browser-rendering/*',
-    Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest
-      const targetUrl = resolveTargetUrl(request)
-      if (Option.isNone(targetUrl)) {
-        return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
-      }
-      const { accountId: requestedAccountId } = yield* decodeAccountPathParams
-      const configuredAccount = yield* CloudflareAccountId
-      const allowedAccountId = yield* configuredAccount.accountId
-      if (String.toLowerCase(requestedAccountId) !== String.toLowerCase(allowedAccountId)) {
-        return yield* Effect.fail(
-          makeDomainProxyError.ProxyForbidden({
-            reason: 'Cloudflare Browser Rendering request accountId does not match configured account',
-          }),
-        )
-      }
-      const bearerToken = yield* UpstreamBearerToken
-      const token = yield* bearerToken.token
-      const upstreamUrl = new URL(`${targetUrl.value.pathname}${targetUrl.value.search}`, cloudflareApiOrigin)
-      const sanitized = sanitizeHeaders(request.headers, crossOriginDirectFetchHeaderPolicy)
-      const headers = Headers.set(sanitized, 'authorization', `Bearer ${Redacted.value(token)}`)
-      return yield* forwardViaHttpClient({
-        headers,
-        request,
-        targetUrl: upstreamUrl,
-      })
-    }),
+    forwardCloudflareBrowserRequest.pipe(requireCloudflareAccountMiddleware),
   ),
 ]
 

@@ -89,32 +89,37 @@ export const forwardWithInjectedHeader = ({
     })
   })
 
-export const catchProxyRouteErrors = <R>(
-  effect: Effect.Effect<HttpServerResponse.HttpServerResponse, ProxyRouteError, R>,
-  unmatchedMessage: (request: HttpServerRequest.HttpServerRequest, targetUrl: URL) => string,
-  targetUrl: URL,
-): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | HttpServerRequest.HttpServerRequest> =>
-  effect.pipe(
-    Effect.catchTags({
-      GitHubAppAuthFailure: () =>
-        Effect.succeed(errorResponse(httpStatusBadGateway, 'GitHub App authentication failed')),
-      HttpServerError: (error) =>
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest
-          return Match.value(error.reason).pipe(
-            Match.tag('RouteNotFound', () => errorResponse(httpStatusForbidden, unmatchedMessage(request, targetUrl))),
-            Match.tag('RequestParseError', () => errorResponse(httpStatusBadRequest, 'Invalid proxy request')),
-            Match.orElse(() => errorResponse(httpStatusInternalServerError, 'Internal proxy router error')),
-          )
-        }),
-      ProxyConfigInvalid: () =>
-        Effect.succeed(errorResponse(httpStatusInternalServerError, 'Proxy configuration error')),
-      ProxyForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
-      ProxyMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
-      SchemaError: () =>
-        Effect.succeed(errorResponse(httpStatusForbidden, 'Request parameters rejected by proxy policy')),
-      UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
-      UpstreamForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
-      UpstreamMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
-    }),
-  )
+export const catchProxyRouteErrorsMiddleware =
+  (
+    unmatchedMessage: (request: HttpServerRequest.HttpServerRequest, targetUrl: URL) => string,
+    targetUrl: URL,
+  ): (<R>(
+    app: Effect.Effect<HttpServerResponse.HttpServerResponse, ProxyRouteError, R>,
+  ) => Effect.Effect<HttpServerResponse.HttpServerResponse, never, R | HttpServerRequest.HttpServerRequest>) =>
+  (app) =>
+    app.pipe(
+      Effect.catchTags({
+        GitHubAppAuthFailure: () =>
+          Effect.succeed(errorResponse(httpStatusBadGateway, 'GitHub App authentication failed')),
+        HttpServerError: (error) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest
+            return Match.value(error.reason).pipe(
+              Match.tag('RouteNotFound', () =>
+                errorResponse(httpStatusForbidden, unmatchedMessage(request, targetUrl)),
+              ),
+              Match.tag('RequestParseError', () => errorResponse(httpStatusBadRequest, 'Invalid proxy request')),
+              Match.orElse(() => errorResponse(httpStatusInternalServerError, 'Internal proxy router error')),
+            )
+          }),
+        ProxyConfigInvalid: () =>
+          Effect.succeed(errorResponse(httpStatusInternalServerError, 'Proxy configuration error')),
+        ProxyForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
+        ProxyMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
+        SchemaError: () =>
+          Effect.succeed(errorResponse(httpStatusForbidden, 'Request parameters rejected by proxy policy')),
+        UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
+        UpstreamForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
+        UpstreamMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
+      }),
+    )

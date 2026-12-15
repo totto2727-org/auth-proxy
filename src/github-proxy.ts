@@ -13,7 +13,6 @@ import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } fro
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
-const emptyBufferLength = 0
 const restWriteMethods: HttpMethod.HttpMethod[] = ['POST', 'PUT', 'PATCH', 'DELETE']
 
 const resolveNodeOwnerQuery = `query ResolveNodeOwner($id: ID!) {
@@ -285,8 +284,10 @@ const forwardRestWriteForOwner = (
 
 const authorizeGraphQL = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest
-  const rawBuffer = yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength)))
-  const bodyBytes = new Uint8Array(rawBuffer)
+  const bodyBytes = yield* request.arrayBuffer.pipe(
+    Effect.map((buffer) => new Uint8Array(buffer)),
+    Effect.orElseSucceed(() => new Uint8Array()),
+  )
   const classification = yield* classifyGraphQLPayload(bodyBytes)
   const token = yield* Match.value(classification).pipe(
     Match.tagsExhaustive({

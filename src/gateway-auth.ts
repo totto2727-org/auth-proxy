@@ -1,5 +1,7 @@
 import type { GatewayIdentity, GatewayMiddlewareContext } from '@cloudflare/zt-types'
 import { Array, Context, Effect, Layer, Predicate, String } from 'effect'
+import { HttpMiddleware } from 'effect/http'
+import type { HttpServerRequest, HttpServerResponse } from 'effect/http'
 
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
@@ -79,3 +81,20 @@ export const makeGatewayAuthFromContext = (context: GatewayMiddlewareContext): G
       }
     }),
 })
+
+export const requireGatewayAuthMiddleware = (
+  expectedHostname: string,
+): (<E, R>(
+  app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R | HttpServerRequest.HttpServerRequest>,
+) => Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  E | DomainProxyError,
+  R | GatewayAuth | HttpServerRequest.HttpServerRequest
+>) =>
+  HttpMiddleware.make((app) =>
+    Effect.gen(function* () {
+      const gatewayAuth = yield* GatewayAuth
+      yield* gatewayAuth.verifyAuthenticated(expectedHostname)
+      return yield* app
+    }),
+  )
