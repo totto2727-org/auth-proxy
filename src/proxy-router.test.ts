@@ -169,6 +169,7 @@ describe('gateway middleware streaming', () => {
         })
 
         const response = yield* invokeGateway({
+          context: makeTestGatewayContext(undefined, { host: 'projektor-api.totto2727.dev' }),
           env: projektorTestEnv,
           next: async (forwardedRequest) => {
             capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
@@ -458,7 +459,7 @@ describe('auth-proxy-cloudflare-browser worker', () => {
             runtime,
           })
           const allowedRes = yield* invokeGateway({
-            context: makeTestGatewayContext(),
+            context: makeTestGatewayContext(undefined, { host: 'browser-api.totto2727.dev' }),
             env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),

@@ -1,0 +1,261 @@
+// Formal specification of the hardened Cloudflare Zero Trust Gateway + 6-Worker auth-proxy boundary.
+// Mirrors the post-fix implementation 1-to-1:
+// - infra/cloudflare/src/zero-trust-gateway-auth-proxy.ts (Do Not Inspect on http.conn.hostname,
+//   6 Forward policies routing on L7 http.request.host because Gateway rejects mixing
+//   http.conn.hostname and http.request.host in Forward rules with code 2091)
+// - src/gateway-middleware.ts (createGatewayRuntime: handleGateway vs handleFetch)
+// - src/gateway-auth.ts (verifyAuthenticated: accountId, policyId, host/SNI match, non-empty identity claims)
+// - src/router.ts (makeHostProxyRouter enforces GatewayAuth before every matched host handler)
+// - src/workers/{github,fatedb,cloudflare-browser,context7,monid,projektor}-runtime.ts
+//   (all 6 default to GatewayAuthDeny + fail-closed UpstreamTransportDeny on direct fetch)
+
+@requirement("REQ-GW-000", "Hardened Gateway ingress, authentication, SNI/Host alignment, and per-request env isolation across all 6 Workers")
+spec GatewayBoundary {
+  enum Phase { Idle, Routed, Responded }
+  enum EntryPoint { GatewayHandle, DirectFetch }
+  enum WorkerId { WGitHub, WFateDb, WBrowser, WContext7, WMonid, WProjektor }
+  enum HostGroup { HGitHub, HFateDb, HBrowser, HContext7, HMonid, HProjektor, HOther }
+  enum IdentityState { IdentityValid, IdentityEmpty, IdentityNullish, IdentityThrows }
+  enum EnvSecretState { SecretAlpha, SecretBeta, SecretMissing }
+  enum Outcome { NoOutcome, ForwardedViaNext, ForwardedViaFetch, ForwardedToFateDb, HealthOk, Denied403, ConfigErr500, BypassedNoInspect }
+
+  state {
+    phase: Phase,
+    entry_point: EntryPoint,
+    worker: WorkerId,
+    sni_host: HostGroup,
+    req_host: HostGroup,
+    is_health_path: Bool,
+    gw_meta_valid: Bool,
+    identity_state: IdentityState,
+    env_secret: EnvSecretState,
+    secret_injected: EnvSecretState,
+    auth_checked: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    entry_point = GatewayHandle
+    worker = WGitHub
+    sni_host = HGitHub
+    req_host = HGitHub
+    is_health_path = false
+    gw_meta_valid = true
+    identity_state = IdentityValid
+    env_secret = SecretAlpha
+    secret_injected = SecretMissing
+    auth_checked = false
+    outcome = NoOutcome
+  }
+
+  @requirement("REQ-GW-001", "Gateway Do Not Inspect bypasses TLS decryption when http.conn.hostname is not in allAuthProxyHosts")
+  action gateway_do_not_inspect(rhost: HostGroup) {
+    requires phase == Idle
+    phase = Responded
+    entry_point = GatewayHandle
+    sni_host = HOther
+    req_host = rhost
+    is_health_path = false
+    gw_meta_valid = true
+    identity_state = IdentityValid
+    env_secret = SecretMissing
+    secret_injected = SecretMissing
+    auth_checked = false
+    outcome = BypassedNoInspect
+    ensures phase == Responded
+    ensures outcome == BypassedNoInspect
+  }
+
+  // Gateway Forward routes on L7 http.request.host; Worker GatewayAuth enforces context.host & context.sni equality.
+  @requirement("REQ-GW-002", "Gateway Forward decrypts allowlisted SNI and routes to the matching service Worker")
+  action gateway_forward_dispatch(
+    sni: HostGroup,
+    rhost: HostGroup,
+    meta_ok: Bool,
+    id_state: IdentityState,
+    secret: EnvSecretState,
+    health: Bool
+  ) {
+    requires phase == Idle
+    requires sni != HOther
+    requires rhost != HOther
+    phase = Routed
+    entry_point = GatewayHandle
+    sni_host = sni
+    req_host = rhost
+    is_health_path = health
+    gw_meta_valid = meta_ok
+    identity_state = id_state
+    env_secret = secret
+    secret_injected = SecretMissing
+    auth_checked = false
+    outcome = NoOutcome
+    if rhost == HGitHub {
+      worker = WGitHub
+    } else {
+      if rhost == HFateDb {
+        worker = WFateDb
+      } else {
+        if rhost == HBrowser {
+          worker = WBrowser
+        } else {
+          if rhost == HContext7 {
+            worker = WContext7
+          } else {
+            if rhost == HMonid {
+              worker = WMonid
+            } else {
+              worker = WProjektor
+            }
+          }
+        }
+      }
+    }
+    ensures phase == Routed
+  }
+
+  @requirement("REQ-GW-003", "Direct fetch invokes runtime.handleFetch with GatewayAuthDeny and UpstreamTransportDeny")
+  action direct_fetch_dispatch(
+    target_worker: WorkerId,
+    rhost: HostGroup,
+    secret: EnvSecretState,
+    health: Bool
+  ) {
+    requires phase == Idle
+    phase = Routed
+    entry_point = DirectFetch
+    worker = target_worker
+    sni_host = HOther
+    req_host = rhost
+    is_health_path = health
+    gw_meta_valid = false
+    identity_state = IdentityNullish
+    env_secret = secret
+    secret_injected = SecretMissing
+    auth_checked = false
+    outcome = NoOutcome
+    ensures phase == Routed
+  }
+
+  @requirement("REQ-GW-004", "Unmatched host serves /_health without secrets and denies all other paths with 403")
+  action handle_unmatched_host() {
+    requires phase == Routed
+    requires not (
+      (worker == WGitHub and req_host == HGitHub) or
+      (worker == WFateDb and req_host == HFateDb) or
+      (worker == WBrowser and req_host == HBrowser) or
+      (worker == WContext7 and req_host == HContext7) or
+      (worker == WMonid and req_host == HMonid) or
+      (worker == WProjektor and req_host == HProjektor)
+    )
+    phase = Responded
+    secret_injected = SecretMissing
+    auth_checked = false
+    if is_health_path {
+      outcome = HealthOk
+    } else {
+      outcome = Denied403
+    }
+    ensures phase == Responded
+  }
+
+  // All 6 Workers enforce GatewayAuth (metadata, host/SNI match, non-empty WARP identity) in makeHostProxyRouter.
+  @requirement("REQ-GW-005", "All 6 Workers enforce GatewayAuth and SNI/Host match before injecting secrets or invoking FATEDB")
+  action handle_matched_worker() {
+    requires phase == Routed
+    requires (worker == WGitHub and req_host == HGitHub) or
+             (worker == WFateDb and req_host == HFateDb) or
+             (worker == WBrowser and req_host == HBrowser) or
+             (worker == WContext7 and req_host == HContext7) or
+             (worker == WMonid and req_host == HMonid) or
+             (worker == WProjektor and req_host == HProjektor)
+    phase = Responded
+    auth_checked = true
+    if entry_point == DirectFetch or not gw_meta_valid or identity_state != IdentityValid or sni_host != req_host {
+      outcome = Denied403
+      secret_injected = SecretMissing
+    } else {
+      if env_secret == SecretMissing {
+        outcome = ConfigErr500
+        secret_injected = SecretMissing
+      } else {
+        if worker == WFateDb {
+          outcome = ForwardedToFateDb
+          secret_injected = SecretMissing
+        } else {
+          if worker == WBrowser {
+            outcome = ForwardedViaFetch
+            secret_injected = env_secret
+          } else {
+            outcome = ForwardedViaNext
+            secret_injected = env_secret
+          }
+        }
+      }
+    }
+    ensures phase == Responded
+    ensures auth_checked
+  }
+
+  @requirement("REQ-GW-007", "Reset per-request state for next request on the same isolate runtime")
+  action finish_request() {
+    requires phase == Responded
+    phase = Idle
+    outcome = NoOutcome
+    secret_injected = SecretMissing
+    auth_checked = false
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-SEC-001", "Secret injection or FateDB forwarding requires authenticated GatewayMiddleware context with valid identity")
+  invariant NoUnauthenticatedSecretInjection {
+    (phase == Responded and (outcome == ForwardedViaNext or outcome == ForwardedViaFetch or outcome == ForwardedToFateDb)) => (
+      entry_point == GatewayHandle and gw_meta_valid and identity_state == IdentityValid and auth_checked
+    )
+  }
+
+  @requirement("REQ-SEC-002", "Gateway next() forwarding with an injected secret never occurs across mismatched SNI and Host")
+  invariant NoCrossHostSniDesyncLeak {
+    (phase == Responded and outcome == ForwardedViaNext and secret_injected != SecretMissing) => (
+      sni_host == req_host
+    )
+  }
+
+  @requirement("REQ-SEC-003", "Missing or blank required secret/binding always fails closed with 500")
+  invariant MissingSecretNeverForwards {
+    (phase == Responded and env_secret == SecretMissing and
+      outcome != BypassedNoInspect and outcome != Denied403 and outcome != HealthOk) => (
+      outcome == ConfigErr500 and secret_injected == SecretMissing
+    )
+  }
+
+  @requirement("REQ-SEC-005", "Injected secret always equals the current request env secret")
+  invariant PerRequestEnvIsolated {
+    (phase == Responded and secret_injected != SecretMissing) => (
+      secret_injected == env_secret
+    )
+  }
+
+  @requirement("REQ-SEC-006", "Non-allowlisted SNI bypasses TLS inspection with no secret injection")
+  invariant NonTargetSniNotInspected {
+    (phase == Responded and entry_point == GatewayHandle and sni_host == HOther) => (
+      outcome == BypassedNoInspect and secret_injected == SecretMissing
+    )
+  }
+
+  @requirement("REQ-GW-005", "Authenticated GitHub forwarding via next() is reachable")
+  reachable ReachAuthedGitHub {
+    phase == Responded and worker == WGitHub and outcome == ForwardedViaNext and secret_injected == SecretAlpha
+  }
+
+  @requirement("REQ-GW-005", "Authenticated FateDB forwarding is reachable")
+  reachable ReachAuthedFateDb {
+    phase == Responded and worker == WFateDb and outcome == ForwardedToFateDb
+  }
+
+  @requirement("REQ-GW-005", "Authenticated Cloudflare Browser forwarding is reachable")
+  reachable ReachAuthedBrowser {
+    phase == Responded and worker == WBrowser and outcome == ForwardedViaFetch and secret_injected == SecretBeta
+  }
+}

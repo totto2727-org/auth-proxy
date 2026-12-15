@@ -1,12 +1,20 @@
 import type { GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Array, Context, Data, Effect, Layer, Predicate, Record, Result } from 'effect'
-import { Headers, HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
-import type { HttpMethod, HttpServerRequest } from 'effect/http'
+import { Array, Context, Data, Effect, Layer, Option, Predicate, Record, Result } from 'effect'
+import { HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
+import type { Headers, HttpMethod, HttpServerRequest } from 'effect/http'
+
+import { hopByHopSanitizePolicy, sanitizeHeaders } from './headers.ts'
 
 export type UpstreamError = Data.TaggedEnum<{
   UpstreamFailure: {
     message: string
     cause: unknown
+  }
+  UpstreamForbidden: {
+    reason: string
+  }
+  UpstreamMethodNotAllowed: {
+    reason: string
   }
 }>
 
@@ -27,45 +35,44 @@ export class UpstreamTransport extends Context.Service<UpstreamTransport, Upstre
   'auth-proxy/UpstreamTransport',
 ) {}
 
+// Default fail-closed transport for direct fetch() invocations that have no Gateway next() binding.
+export const UpstreamTransportDeny: Layer.Layer<UpstreamTransport> = Layer.succeed(UpstreamTransport, {
+  forward: () =>
+    Effect.fail(
+      makeUpstreamError.UpstreamForbidden({
+        reason: 'Direct fetch upstream forwarding is disabled; use Cloudflare Gateway',
+      }),
+    ),
+})
+
 const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
 
-const hopByHopHeaders: string[] = [
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]
-
 export const stripHopByHopHeaders = (headers: Headers.Headers): Headers.Headers =>
-  Array.reduce(hopByHopHeaders, headers, (acc, key) => Headers.remove(acc, key))
+  sanitizeHeaders(headers, hopByHopSanitizePolicy)
 
-const toHttpMethod = (method: string): HttpMethod.HttpMethod => {
+const toHttpMethod = (method: string): Option.Option<HttpMethod.HttpMethod> => {
   if (method === 'GET') {
-    return 'GET'
+    return Option.some('GET')
   }
   if (method === 'POST') {
-    return 'POST'
+    return Option.some('POST')
   }
   if (method === 'PUT') {
-    return 'PUT'
+    return Option.some('PUT')
   }
   if (method === 'DELETE') {
-    return 'DELETE'
+    return Option.some('DELETE')
   }
   if (method === 'PATCH') {
-    return 'PATCH'
+    return Option.some('PATCH')
   }
   if (method === 'HEAD') {
-    return 'HEAD'
+    return Option.some('HEAD')
   }
   if (method === 'OPTIONS') {
-    return 'OPTIONS'
+    return Option.some('OPTIONS')
   }
-  return 'GET'
+  return Option.none()
 }
 
 const buildOutgoingBody = (
@@ -93,8 +100,16 @@ export const makeForwardViaHttpClient: Effect.Effect<
     request,
     targetUrl,
   }: ForwardOptions) {
+    const resolvedMethod = toHttpMethod(request.method)
+    if (Option.isNone(resolvedMethod)) {
+      return yield* Effect.fail(
+        makeUpstreamError.UpstreamMethodNotAllowed({
+          reason: `HTTP method ${request.method} is not supported by proxy`,
+        }),
+      )
+    }
     const sanitized = stripHopByHopHeaders(headers)
-    const outgoing = HttpClientRequest.make(toHttpMethod(request.method))(targetUrl.toString()).pipe(
+    const outgoing = HttpClientRequest.make(resolvedMethod.value)(targetUrl.toString()).pipe(
       HttpClientRequest.setHeaders(sanitized),
       HttpClientRequest.setBody(buildOutgoingBody(request, bodyOverride)),
     )
@@ -150,12 +165,20 @@ export const makeGatewayNextUpstreamTransport = (
   originalRequest: Request,
 ): UpstreamTransportShape => ({
   forward: ({ bodyOverride, headers, request }) => {
+    const resolvedMethod = toHttpMethod(request.method)
+    if (Option.isNone(resolvedMethod)) {
+      return Effect.fail(
+        makeUpstreamError.UpstreamMethodNotAllowed({
+          reason: `HTTP method ${request.method} is not supported by proxy`,
+        }),
+      )
+    }
     const sanitized = stripHopByHopHeaders(headers)
     const nativeHeaders = new globalThis.Headers(toStringHeaderEntries(sanitized))
-    const body = resolveGatewayBody(request.method, bodyOverride, originalRequest)
+    const body = resolveGatewayBody(resolvedMethod.value, bodyOverride, originalRequest)
     const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
-      ? { body, duplex: 'half', headers: nativeHeaders, method: request.method }
-      : { headers: nativeHeaders, method: request.method }
+      ? { body, duplex: 'half', headers: nativeHeaders, method: resolvedMethod.value }
+      : { headers: nativeHeaders, method: resolvedMethod.value }
     const forwarded = new Request(originalRequest.url, init)
     return Effect.tryPromise({
       catch: (cause) =>

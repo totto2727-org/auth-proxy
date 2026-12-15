@@ -1,4 +1,4 @@
-import { Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
+import { Array, Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
 import type { Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerRequest } from 'effect/http'
@@ -7,13 +7,12 @@ import type { HttpMethod, HttpServerResponse } from 'effect/http'
 import { GitHubAppTokenProvider } from './github-app.ts'
 import { GitHubCredentials } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
-import { classifyGraphQLPayload, extractGraphQLTargetHint } from './graphql.ts'
+import { classifyGraphQLPayload, extractGraphQLTargetHints } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
 import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
-const emptyBufferLength = 0
 const restWriteMethods: HttpMethod.HttpMethod[] = ['POST', 'PUT', 'PATCH', 'DELETE']
 
 const resolveNodeOwnerQuery = `query ResolveNodeOwner($id: ID!) {
@@ -92,7 +91,9 @@ const resolveGraphQLNodeOwner = (
       .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeNodeOwnerResponse), Effect.option)
     const node = Option.isSome(decodedOption) ? decodedOption.value.data?.node : undefined
     const resolved = node?.repository?.owner.login ?? node?.owner?.login ?? node?.login
-    return Predicate.isString(resolved) && !String.isEmpty(resolved) ? Option.some(resolved) : Option.none()
+    return Predicate.isString(resolved) && !String.isEmpty(resolved)
+      ? Option.some(String.toLowerCase(String.trim(resolved)))
+      : Option.none()
   })
 
 const publicReadonlyToken: Effect.Effect<Redacted.Redacted, DomainProxyError, GitHubCredentials> = Effect.gen(
@@ -107,30 +108,47 @@ const resolveGraphQLMutationOwner = (
 ): Effect.Effect<string, DomainProxyError, AuthProxyPolicy | GitHubCredentials | HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const policy = yield* AuthProxyPolicy
-    const hint = yield* extractGraphQLTargetHint(bodyBytes)
-    const resolvedOwner = yield* Match.value(hint).pipe(
-      Match.tagsExhaustive({
-        NodeId: ({ nodeId }) =>
-          Effect.gen(function* () {
-            const readToken = yield* publicReadonlyToken
-            return yield* resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl)
-          }),
-        Owner: ({ owner }) => Effect.succeed(Option.some(owner)),
-        Unknown: () => Effect.succeed(Option.none<string>()),
-      }),
-    )
-    if (Option.isNone(resolvedOwner)) {
+    const hints = yield* extractGraphQLTargetHints(bodyBytes)
+    const owners = new Set<string>(hints.owners)
+
+    if (Array.isReadonlyArrayNonEmpty(hints.nodeIds)) {
+      const readToken = yield* publicReadonlyToken
+      const resolvedNodeOwners = yield* Effect.forEach(hints.nodeIds, (nodeId) =>
+        resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl).pipe(
+          Effect.flatMap((resolved) =>
+            Option.isSome(resolved)
+              ? Effect.succeed(resolved.value)
+              : Effect.fail(
+                  makeDomainProxyError.ProxyForbidden({
+                    reason: 'Could not determine target owner for GitHub GraphQL mutation node',
+                  }),
+                ),
+          ),
+        ),
+      )
+      resolvedNodeOwners.forEach((resolvedOwner) => {
+        owners.add(resolvedOwner)
+      })
+    }
+
+    const [singleOwner, ...extraOwners] = [...owners]
+    if (Predicate.isNullish(singleOwner)) {
       return yield* Effect.fail(
         makeDomainProxyError.ProxyForbidden({
           reason: 'Could not determine target owner for GitHub GraphQL mutation',
         }),
       )
     }
-    yield* ensureAllowedOwner(
-      resolvedOwner.value,
-      `GitHub GraphQL mutation to external owner ${resolvedOwner.value} is blocked`,
-    )
-    return resolvedOwner.value
+    if (Array.isReadonlyArrayNonEmpty(extraOwners)) {
+      return yield* Effect.fail(
+        makeDomainProxyError.ProxyForbidden({
+          reason: 'GitHub GraphQL mutation targeting multiple owners is blocked',
+        }),
+      )
+    }
+
+    yield* ensureAllowedOwner(singleOwner, `GitHub GraphQL mutation to external owner ${singleOwner} is blocked`)
+    return singleOwner
   })
 
 /*
@@ -225,18 +243,20 @@ const selectGraphQLReadToken = (
   GitHubAppTokenProvider | GitHubCredentials | Signature.Signature
 > =>
   Effect.gen(function* () {
-    const hint = yield* extractGraphQLTargetHint(bodyBytes)
+    const hints = yield* extractGraphQLTargetHints(bodyBytes)
     /*
-     * Only an owner named in the variables selects the App token. A node ID is not resolved for reads: the resolver
-     * uses `GH_PUBLIC_READONLY_TOKEN`, which cannot see the private nodes that would need the App token.
+     * Only a query targeting a single explicit owner (without unresolved node IDs or mixed owners) selects the App
+     * token. Cross-owner queries, external owners, and node-ID lookups fall back to `GH_PUBLIC_READONLY_TOKEN`.
      */
-    return yield* Match.value(hint).pipe(
-      Match.tagsExhaustive({
-        NodeId: () => publicReadonlyToken,
-        Owner: ({ owner }) => selectReadTokenForOwner(owner),
-        Unknown: () => publicReadonlyToken,
-      }),
-    )
+    const [singleOwner, ...extraOwners] = hints.owners
+    if (
+      Array.isReadonlyArrayEmpty(hints.nodeIds) &&
+      Predicate.isNotNullish(singleOwner) &&
+      Array.isReadonlyArrayEmpty(extraOwners)
+    ) {
+      return yield* selectReadTokenForOwner(singleOwner)
+    }
+    return yield* publicReadonlyToken
   })
 
 const forwardRestWriteForOwner = (
@@ -264,8 +284,10 @@ const forwardRestWriteForOwner = (
 
 const authorizeGraphQL = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest
-  const rawBuffer = yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength)))
-  const bodyBytes = new Uint8Array(rawBuffer)
+  const bodyBytes = yield* request.arrayBuffer.pipe(
+    Effect.map((buffer) => new Uint8Array(buffer)),
+    Effect.orElseSucceed(() => new Uint8Array()),
+  )
   const classification = yield* classifyGraphQLPayload(bodyBytes)
   const token = yield* Match.value(classification).pipe(
     Match.tagsExhaustive({

@@ -1,0 +1,130 @@
+// Formal specification of the three single-token Workers (context7, monid, projektor).
+// Mirrors src/single-token-runtime.ts, src/api-token-proxy.ts, src/headers.ts, and src/upstream.ts 1-to-1:
+// - Host allowlists: context7.com + mcp.context7.com, api.monid.ai, projektor-api.totto2727.dev
+// - Middleware: requireGatewayAuthMiddleware (GatewayAuthDeny + UpstreamTransportDeny on direct fetch)
+// - Header sanitization: gatewayNextProxyHeaderPolicy (hop-by-hop + cf-* + true-client-ip + client auth)
+// - HTTP methods: strict 7-method allowlist returning 405 on unknown methods
+
+@requirement("REQ-ST-000", "Single-token Worker host isolation, secret isolation, GatewayAuth enforcement, header sanitization, and method allowlist")
+spec SingleTokenProxy {
+  enum Phase { Idle, Handled }
+  enum Worker { WContext7, WMonid, WProjektor }
+  enum Host { HContext7, HMonid, HProjektor, HOther }
+  enum MethodKind { StandardMethod, UnknownMethod }
+  enum SecretState { SecretPresent, SecretMissing }
+  enum Outcome { Pending, ForwardedViaNext, Denied403, MethodNotAllowed405, ConfigErr500 }
+
+  state {
+    phase: Phase,
+    worker: Worker,
+    host: Host,
+    method_kind: MethodKind,
+    gw_authed: Bool,
+    secret_state: SecretState,
+    upstream_token_worker: Worker,
+    upstream_has_client_auth: Bool,
+    upstream_has_hop_by_hop: Bool,
+    upstream_has_cf_boundary: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    worker = WContext7
+    host = HContext7
+    method_kind = StandardMethod
+    gw_authed = true
+    secret_state = SecretPresent
+    upstream_token_worker = WContext7
+    upstream_has_client_auth = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    outcome = Pending
+  }
+
+  @requirement("REQ-ST-001", "Enforce GatewayAuth, exact host allowlist, secret presence, and 7-method allowlist before calling Gateway next()")
+  action handle_request(
+    w: Worker,
+    req_host: Host,
+    mkind: MethodKind,
+    authed: Bool,
+    sec: SecretState
+  ) {
+    requires phase == Idle
+    phase = Handled
+    worker = w
+    host = req_host
+    method_kind = mkind
+    gw_authed = authed
+    secret_state = sec
+    upstream_token_worker = w
+    upstream_has_client_auth = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+
+    if not authed or not (
+      (w == WContext7 and req_host == HContext7) or
+      (w == WMonid and req_host == HMonid) or
+      (w == WProjektor and req_host == HProjektor)
+    ) {
+      outcome = Denied403
+    } else {
+      if sec == SecretMissing {
+        outcome = ConfigErr500
+      } else {
+        if mkind == UnknownMethod {
+          outcome = MethodNotAllowed405
+        } else {
+          outcome = ForwardedViaNext
+        }
+      }
+    }
+    ensures phase == Handled
+  }
+
+  @requirement("REQ-ST-002", "Reset per-request state for next invocation")
+  action finish_request() {
+    requires phase == Handled
+    phase = Idle
+    outcome = Pending
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-ST-SEC-001", "Each single-token Worker only injects its own secret for its own allowed host(s) with verified GatewayAuth")
+  invariant HostAndSecretIsolation {
+    (phase == Handled and outcome == ForwardedViaNext) => (
+      gw_authed and secret_state == SecretPresent and upstream_token_worker == worker and
+      method_kind == StandardMethod and
+      ((worker == WContext7 and host == HContext7) or
+       (worker == WMonid and host == HMonid) or
+       (worker == WProjektor and host == HProjektor))
+    )
+  }
+
+  @requirement("REQ-ST-SEC-002", "Forwarded requests strip client auth, Cloudflare boundary, and hop-by-hop headers")
+  invariant StripsBoundaryHeaders {
+    (phase == Handled and outcome == ForwardedViaNext) => (
+      not upstream_has_client_auth and not upstream_has_hop_by_hop and not upstream_has_cf_boundary
+    )
+  }
+
+  @requirement("REQ-ST-SEC-003", "Unknown HTTP methods are rejected with 405 and never forwarded")
+  invariant UnknownMethodRejected {
+    (phase == Handled and gw_authed and secret_state == SecretPresent and method_kind == UnknownMethod and
+      ((worker == WContext7 and host == HContext7) or
+       (worker == WMonid and host == HMonid) or
+       (worker == WProjektor and host == HProjektor))) => (
+      outcome == MethodNotAllowed405
+    )
+  }
+
+  @requirement("REQ-ST-001", "Authenticated Projektor forwarding via next() is reachable")
+  reachable ReachProjektorForward {
+    phase == Handled and worker == WProjektor and host == HProjektor and outcome == ForwardedViaNext
+  }
+
+  @requirement("REQ-ST-001", "Cross-host rejection with 403 is reachable")
+  reachable ReachCrossHostDenied {
+    phase == Handled and worker == WContext7 and host == HMonid and outcome == Denied403
+  }
+}

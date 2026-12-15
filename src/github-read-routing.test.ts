@@ -163,7 +163,7 @@ describe('github write routing with installations', () => {
               method: 'POST',
             }),
             githubGraphQLRequest({
-              query: 'mutation($owner: String!) { createIssue(input: {}) { clientMutationId } }',
+              query: 'mutation($owner: String!) { createIssue(input: { owner: $owner }) { clientMutationId } }',
               variables: { owner: 'totto2727-org' },
             }),
           ]

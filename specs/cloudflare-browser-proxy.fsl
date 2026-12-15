@@ -1,0 +1,141 @@
+// Formal specification of auth-proxy-cloudflare-browser.
+// Mirrors src/workers/cloudflare-browser-runtime.ts, src/headers.ts, and src/upstream.ts 1-to-1:
+// - Host allowlist: browser-api.totto2727.dev
+// - Middleware: requireGatewayAuthMiddleware -> requireCloudflareAccountMiddleware (CLOUDFLARE_ACCOUNT_ID exact match)
+// - Route: WHATWG URL normalized /client/v4/accounts/:accountId/browser-rendering/*
+// - Egress: direct FetchHttpClient to https://api.cloudflare.com (never calls Gateway next())
+// - Header sanitization: crossOriginDirectFetchHeaderPolicy (hop-by-hop + cf-* + true-client-ip + client auth + host/forwarded)
+// - HTTP methods: strict 7-method allowlist returning 405 on unknown methods
+
+@requirement("REQ-CB-000", "auth-proxy-cloudflare-browser account containment, direct egress, header sanitization, and method allowlist")
+spec CloudflareBrowserProxy {
+  enum Phase { Idle, Handled }
+  enum Host { HBrowser, HOther }
+  enum BrowserPath { ValidOwnedAccount, ValidOtherAccount, NonBrowserApiPath }
+  enum MethodKind { StandardMethod, UnknownMethod }
+  enum ConfigState { ConfigValid, AccountIdMissing, TokenMissing }
+  enum Outcome { Pending, ForwardedDirect, Denied403, MethodNotAllowed405, ConfigErr500 }
+
+  state {
+    phase: Phase,
+    host: Host,
+    browser_path: BrowserPath,
+    method_kind: MethodKind,
+    gw_authed: Bool,
+    config_state: ConfigState,
+    called_next: Bool,
+    upstream_has_client_auth: Bool,
+    upstream_has_client_host: Bool,
+    upstream_has_hop_by_hop: Bool,
+    upstream_has_cf_boundary: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    host = HBrowser
+    browser_path = ValidOwnedAccount
+    method_kind = StandardMethod
+    gw_authed = true
+    config_state = ConfigValid
+    called_next = false
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+    outcome = Pending
+  }
+
+  @requirement("REQ-CB-001", "Handle incoming Cloudflare Browser Rendering request with GatewayAuth, accountId middleware, and direct api.cloudflare.com egress")
+  action handle_request(
+    req_host: Host,
+    bpath: BrowserPath,
+    mkind: MethodKind,
+    authed: Bool,
+    cfg: ConfigState
+  ) {
+    requires phase == Idle
+    phase = Handled
+    host = req_host
+    browser_path = bpath
+    method_kind = mkind
+    gw_authed = authed
+    config_state = cfg
+    called_next = false
+    upstream_has_client_auth = false
+    upstream_has_client_host = false
+    upstream_has_hop_by_hop = false
+    upstream_has_cf_boundary = false
+
+    if req_host != HBrowser or not authed or bpath == NonBrowserApiPath {
+      outcome = Denied403
+    } else {
+      if cfg == AccountIdMissing {
+        outcome = ConfigErr500
+      } else {
+        if bpath == ValidOtherAccount {
+          outcome = Denied403
+        } else {
+          if cfg == TokenMissing {
+            outcome = ConfigErr500
+          } else {
+            if mkind == UnknownMethod {
+              outcome = MethodNotAllowed405
+            } else {
+              outcome = ForwardedDirect
+            }
+          }
+        }
+      }
+    }
+    ensures phase == Handled
+    ensures not called_next
+  }
+
+  @requirement("REQ-CB-002", "Reset per-request state for next invocation")
+  action finish_request() {
+    requires phase == Handled
+    phase = Idle
+    outcome = Pending
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-CB-SEC-001", "auth-proxy-cloudflare-browser never invokes Gateway next()")
+  invariant NeverCallsNext {
+    phase == Handled => not called_next
+  }
+
+  @requirement("REQ-CB-SEC-002", "Forwarded requests strip client auth, host/forwarded, Cloudflare boundary, and hop-by-hop headers")
+  invariant StripsAllBoundaryHeaders {
+    (phase == Handled and outcome == ForwardedDirect) => (
+      not upstream_has_client_auth and not upstream_has_client_host and
+      not upstream_has_hop_by_hop and not upstream_has_cf_boundary
+    )
+  }
+
+  @requirement("REQ-CB-SEC-003", "Forwarded requests stay strictly within owned account browser-rendering path with valid GatewayAuth and config")
+  invariant OwnedAccountAndPathContained {
+    (phase == Handled and outcome == ForwardedDirect) => (
+      host == HBrowser and gw_authed and browser_path == ValidOwnedAccount and
+      config_state == ConfigValid and method_kind == StandardMethod
+    )
+  }
+
+  @requirement("REQ-CB-SEC-004", "Unknown HTTP methods are rejected with 405 and never forwarded")
+  invariant UnknownMethodRejected {
+    (phase == Handled and host == HBrowser and gw_authed and browser_path == ValidOwnedAccount and
+      config_state == ConfigValid and method_kind == UnknownMethod) => (
+      outcome == MethodNotAllowed405
+    )
+  }
+
+  @requirement("REQ-CB-001", "Authenticated owned-account Browser Rendering forward is reachable")
+  reachable ReachBrowserForward {
+    phase == Handled and outcome == ForwardedDirect
+  }
+
+  @requirement("REQ-CB-001", "Mismatched accountId denial is reachable")
+  reachable ReachOtherAccountDenied {
+    phase == Handled and browser_path == ValidOtherAccount and outcome == Denied403
+  }
+}

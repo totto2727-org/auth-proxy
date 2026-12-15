@@ -5,6 +5,7 @@ import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
+import { CloudflareAccountId, makeCloudflareAccountId } from '#src/cloudflare-account.ts'
 import { makeUpstreamBearerToken, makeUpstreamBearerTokenLayer, UpstreamBearerToken } from '#src/config.ts'
 import type {
   CloudflareBrowserConfigEnv,
@@ -45,22 +46,30 @@ export const makeTestGatewayContext = (
     const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
     return result
   },
-): GatewayMiddlewareContext => ({
-  accountId: 'test-account',
-  devicePosture: async () => {
-    const result = await Promise.resolve({ checks: { passed: [] } })
-    return result
-  },
-  domainCategories: [],
-  dstIp: '1.1.1.1',
-  dstPort: httpsPort,
-  host: 'fatedb-api.totto2727.dev',
-  identity: identityFn,
-  networkProtocol: 'tcp',
-  policyId: '00000000-0000-0000-0000-000000000000',
-  srcIp: '10.0.0.1',
-  srcPort: testSourcePort,
-  uri: 'https://fatedb-api.totto2727.dev/api/graphs',
+  overrides?: Partial<Pick<GatewayMiddlewareContext, 'accountId' | 'host' | 'policyId' | 'sni' | 'uri'>>,
+): GatewayMiddlewareContext => {
+  const base: GatewayMiddlewareContext = {
+    accountId: overrides?.accountId ?? 'test-account',
+    devicePosture: async () => {
+      const result = await Promise.resolve({ checks: { passed: [] } })
+      return result
+    },
+    domainCategories: [],
+    dstIp: '1.1.1.1',
+    dstPort: httpsPort,
+    host: overrides?.host ?? 'fatedb-api.totto2727.dev',
+    identity: identityFn,
+    networkProtocol: 'tcp',
+    policyId: overrides?.policyId ?? '00000000-0000-0000-0000-000000000000',
+    srcIp: '10.0.0.1',
+    srcPort: testSourcePort,
+    uri: overrides?.uri ?? 'https://fatedb-api.totto2727.dev/api/graphs',
+  }
+  return Predicate.isNotNullish(overrides?.sni) ? { ...base, sni: overrides.sni } : base
+}
+
+export const GatewayAuthAllow: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, {
+  verifyAuthenticated: () => Effect.void,
 })
 
 export const githubTestEnv: GitHubConfigEnv = {
@@ -68,6 +77,7 @@ export const githubTestEnv: GitHubConfigEnv = {
 }
 
 export const cloudflareBrowserTestEnv: CloudflareBrowserConfigEnv = {
+  CLOUDFLARE_ACCOUNT_ID: 'acct-1',
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
 }
 
@@ -193,6 +203,8 @@ const makeSingleTokenTestHandler = (
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const testLayer = routerLayer.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuthAllow for unit routing tests.
+      Layer.provideMerge(GatewayAuthAllow),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides capturing UpstreamTransport.
       Layer.provideMerge(makeCapturingTransportLayer(captured)),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
@@ -215,6 +227,8 @@ export const makeGitHubTestHandler = (
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const testLayer = GitHubProxyRouterLive.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides GatewayAuthAllow for unit routing tests.
+      Layer.provideMerge(GatewayAuthAllow),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides static GitHub App token provider.
       Layer.provideMerge(appTokenLayer),
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides mock GraphQL HttpClient.
@@ -263,7 +277,7 @@ const makeCapturingHttpClient = (captured: Ref.Ref<CapturedForward[]>): HttpClie
   )
 
 export const makeCloudflareBrowserTestHandler = (
-  gatewayAuthLayer: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, { verifyAuthenticated: Effect.void }),
+  gatewayAuthLayer: Layer.Layer<GatewayAuth> = GatewayAuthAllow,
   env: CloudflareBrowserConfigEnv = cloudflareBrowserTestEnv,
 ): Effect.Effect<
   {
@@ -290,6 +304,11 @@ export const makeCloudflareBrowserTestHandler = (
       Context.make(
         UpstreamBearerToken,
         makeUpstreamBearerToken(requestEnv.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+      ).pipe(
+        Context.add(
+          CloudflareAccountId,
+          makeCloudflareAccountId(requestEnv.CLOUDFLARE_ACCOUNT_ID, 'CLOUDFLARE_ACCOUNT_ID'),
+        ),
       ),
     )
     yield* Effect.addFinalizer(() => runPromise(runtime.dispose))

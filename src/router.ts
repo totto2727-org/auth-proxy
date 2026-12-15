@@ -2,8 +2,10 @@ import { Effect, Option, Record, String } from 'effect'
 import type { Context, Scope } from 'effect'
 import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 
+import { requireGatewayAuthMiddleware } from './gateway-auth.ts'
+import type { GatewayAuth } from './gateway-auth.ts'
 import { httpStatusBadRequest, httpStatusOk } from './http-status.ts'
-import { catchProxyRouteErrors, errorResponse, resolveTargetUrl } from './proxy.ts'
+import { catchProxyRouteErrorsMiddleware, errorResponse, resolveTargetUrl } from './proxy.ts'
 import type { ProxyRouteError } from './proxy.ts'
 
 const maxRouteParamLength = 512
@@ -25,7 +27,7 @@ export interface HostProxyRouterShape<R> {
   ) => Effect.Effect<
     HttpServerResponse.HttpServerResponse,
     never,
-    Scope.Scope | HttpServerRequest.HttpServerRequest | R
+    Scope.Scope | HttpServerRequest.HttpServerRequest | GatewayAuth | R
   >
 }
 
@@ -50,16 +52,16 @@ export const makeHostProxyRouter = <R>(
       dispatch: (targetUrl) => {
         const matchedHostHandler = Record.get(exactHostHandlers, String.toLowerCase(targetUrl.hostname))
         if (Option.isSome(matchedHostHandler)) {
-          return catchProxyRouteErrors(
-            matchedHostHandler.value,
-            (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
-            targetUrl,
+          return matchedHostHandler.value.pipe(
+            requireGatewayAuthMiddleware(targetUrl.hostname),
+            catchProxyRouteErrorsMiddleware(
+              (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
+              targetUrl,
+            ),
           )
         }
-        return catchProxyRouteErrors(
-          workerDirectHandler,
-          (_request, url) => `No proxy policy matched host ${url.hostname}`,
-          targetUrl,
+        return workerDirectHandler.pipe(
+          catchProxyRouteErrorsMiddleware((_request, url) => `No proxy policy matched host ${url.hostname}`, targetUrl),
         )
       },
     }
@@ -70,7 +72,7 @@ export const dispatchWithRouter = <RouterService, R>(
 ): Effect.Effect<
   HttpServerResponse.HttpServerResponse,
   never,
-  Scope.Scope | HttpServerRequest.HttpServerRequest | RouterService | R
+  Scope.Scope | HttpServerRequest.HttpServerRequest | GatewayAuth | RouterService | R
 > =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
