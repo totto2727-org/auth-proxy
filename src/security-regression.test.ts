@@ -1,22 +1,27 @@
 import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Match, Option, Ref } from 'effect'
+import { Headers, HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
   appInstallationToken,
   cloudflareBrowserTestEnv,
   context7TestEnv,
   githubTestEnv,
-  invokeWebHandler,
+  invokeProxyHandler,
   makeCloudflareBrowserTestHandler,
   makeGitHubTestHandler,
   makeInstalledOwnersAppTokenLayer,
   makeTestGatewayContext,
   monidTestEnv,
+  postJsonRequest,
   projektorTestEnv,
   runPromise,
+  toWebRequest,
+  toWebResponse,
 } from '#tests/proxy-harness.ts'
 
+import type { FateDbFetcher } from './fatedb-proxy.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { classifyGraphQLDocument } from './graphql.ts'
 import {
@@ -39,23 +44,40 @@ const isPureReadQuery = (result: ReturnType<typeof classifyGraphQLDocument>): bo
   )
 
 const unusedNext: GatewayMiddlewareNext = async () => {
-  const response = await Promise.resolve(new Response('unexpected-next', { status: httpStatusOk }))
+  const response = await Promise.resolve(
+    toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusOk })),
+  )
   return response
 }
 
-const invokeFetch = <Env>(runtime: AuthProxyRuntime<Env>, request: Request, env: Env): Effect.Effect<Response> =>
-  runPromise(async () => {
-    const response = await runtime.handleFetch(request, env)
-    return response
+const invokeFetch = <Env>(
+  runtime: AuthProxyRuntime<Env>,
+  request: HttpClientRequest.HttpClientRequest,
+  env: Env,
+): Effect.Effect<Response> =>
+  Effect.gen(function* () {
+    const webRequest = yield* toWebRequest(request)
+    return yield* runPromise(async () => {
+      const response = await runtime.handleFetch(webRequest, env)
+      return response
+    })
   })
 
 const invokeGw = <Env>(
   runtime: AuthProxyRuntime<Env>,
-  input: { context: GatewayMiddlewareContext; env: Env; next: GatewayMiddlewareNext; request: Request },
+  input: {
+    context: GatewayMiddlewareContext
+    env: Env
+    next: GatewayMiddlewareNext
+    request: HttpClientRequest.HttpClientRequest
+  },
 ): Effect.Effect<Response> =>
-  runPromise(async () => {
-    const response = await runtime.handleGateway(input)
-    return response
+  Effect.gen(function* () {
+    const webRequest = yield* toWebRequest(input.request)
+    return yield* runPromise(async () => {
+      const response = await runtime.handleGateway({ ...input, request: webRequest })
+      return response
+    })
   })
 
 describe('gatewayAuth enforcement across split workers', () => {
@@ -78,19 +100,23 @@ describe('gatewayAuth enforcement across split workers', () => {
         const nextCalls: string[] = []
         const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
           nextCalls.push(forwarded.url)
-          const response = await Promise.resolve(new Response('ok', { status: httpStatusOk }))
+          const response = await Promise.resolve(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
           return response
         }
 
         const directFetchResponses = yield* Effect.all([
           invokeFetch(
             githubRuntime,
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy'),
+            HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy'),
             githubTestEnv,
           ),
-          invokeFetch(context7Runtime, new Request('https://context7.com/api/v1/search'), context7TestEnv),
-          invokeFetch(monidRuntime, new Request('https://api.monid.ai/v1/monitors'), monidTestEnv),
-          invokeFetch(projektorRuntime, new Request('https://projektor-api.totto2727.dev/v1/issues'), projektorTestEnv),
+          invokeFetch(context7Runtime, HttpClientRequest.get('https://context7.com/api/v1/search'), context7TestEnv),
+          invokeFetch(monidRuntime, HttpClientRequest.get('https://api.monid.ai/v1/monitors'), monidTestEnv),
+          invokeFetch(
+            projektorRuntime,
+            HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+            projektorTestEnv,
+          ),
         ])
 
         const unauthGatewayResponses = yield* Effect.all([
@@ -104,7 +130,7 @@ describe('gatewayAuth enforcement across split workers', () => {
             ),
             env: projektorTestEnv,
             next: trackingNext,
-            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+            request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
           }),
           invokeGw(projektorRuntime, {
             context: makeTestGatewayContext(
@@ -116,13 +142,13 @@ describe('gatewayAuth enforcement across split workers', () => {
             ),
             env: projektorTestEnv,
             next: trackingNext,
-            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+            request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
           }),
           invokeGw(githubRuntime, {
             context: makeTestGatewayContext(undefined, { accountId: '   ', host: 'api.github.com', policyId: '' }),
             env: githubTestEnv,
             next: trackingNext,
-            request: new Request('https://api.github.com/repos/totto2727-org/auth-proxy'),
+            request: HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy'),
           }),
         ])
 
@@ -149,13 +175,13 @@ describe('gateway host and TLS SNI binding', () => {
           context: makeTestGatewayContext(undefined, { host: 'github.com' }),
           env: projektorTestEnv,
           next: unusedNext,
-          request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+          request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
         })
         const sniMismatch = yield* invokeGw(runtime, {
           context: makeTestGatewayContext(undefined, { host: 'projektor-api.totto2727.dev', sni: 'context7.com' }),
           env: projektorTestEnv,
           next: unusedNext,
-          request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
+          request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
         })
 
         expect([hostMismatch.status, sniMismatch.status]).toStrictEqual([httpStatusForbidden, httpStatusForbidden])
@@ -196,10 +222,9 @@ describe('graphQL AST classification and target binding', () => {
         ]
 
         const blockedStatuses = yield* Effect.forEach(blockedMutations, (body) =>
-          invokeWebHandler(
-            handler,
-            new Request('https://api.github.com/graphql', { body: JSON.stringify(body), method: 'POST' }),
-          ).pipe(Effect.map((res) => res.status)),
+          invokeProxyHandler(handler, postJsonRequest('https://api.github.com/graphql', body)).pipe(
+            Effect.map((res) => res.status),
+          ),
         )
 
         const readQueries = [
@@ -214,10 +239,9 @@ describe('graphQL AST classification and target binding', () => {
           { query: 'query { repository(owner: "totto2727-org", name: "auth-proxy") { id } }' },
         ]
         const readStatuses = yield* Effect.forEach(readQueries, (body) =>
-          invokeWebHandler(
-            handler,
-            new Request('https://api.github.com/graphql', { body: JSON.stringify(body), method: 'POST' }),
-          ).pipe(Effect.map((res) => res.status)),
+          invokeProxyHandler(handler, postJsonRequest('https://api.github.com/graphql', body)).pipe(
+            Effect.map((res) => res.status),
+          ),
         )
         const forwarded = yield* Ref.get(captured)
 
@@ -246,50 +270,46 @@ describe('path normalization, accountId, and HTTP method validation', () => {
         const github = yield* makeGitHubTestHandler()
 
         const responses = yield* Effect.all([
-          invokeWebHandler(
+          invokeProxyHandler(
             browser.handler,
-            new Request(
+            HttpClientRequest.get(
               'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/../../../../user/tokens/verify',
             ),
           ),
-          invokeWebHandler(
+          invokeProxyHandler(
             browser.handler,
-            new Request(
+            HttpClientRequest.get(
               'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/%2e%2e/%2e%2e/%2e%2e/%2e%2e/user/tokens/verify',
             ),
           ),
-          invokeWebHandler(
+          invokeProxyHandler(
             browser.handler,
-            new Request(
+            HttpClientRequest.post(
               'https://browser-api.totto2727.dev/client/v4/accounts/other-account/browser-rendering/markdown',
-              { method: 'POST' },
             ),
           ),
-          invokeWebHandler(
+          invokeProxyHandler(
             browserMissingAccount.handler,
-            new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown', {
-              method: 'POST',
-            }),
+            HttpClientRequest.post(
+              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown',
+            ),
           ),
-          invokeWebHandler(
-            browser.handler,
-            new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/content', {
-              method: 'PROPFIND',
-            }),
+          browser.invokeWithMethod(
+            'PROPFIND',
+            'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/content',
           ),
-          invokeWebHandler(
+          invokeProxyHandler(
             github.handler,
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/../../other-org/victim/issues', {
-              body: '{}',
-              method: 'POST',
+            postJsonRequest('https://api.github.com/repos/totto2727-org/auth-proxy/../../other-org/victim/issues', {
+              title: 'blocked',
             }),
           ),
-          invokeWebHandler(
+          invokeProxyHandler(
             github.handler,
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/%2e%2e/%2e%2e/other-org/victim/issues', {
-              body: '{}',
-              method: 'POST',
-            }),
+            postJsonRequest(
+              'https://api.github.com/repos/totto2727-org/auth-proxy/%2e%2e/%2e%2e/other-org/victim/issues',
+              { title: 'blocked' },
+            ),
           ),
         ])
 
@@ -313,13 +333,13 @@ describe('path normalization, accountId, and HTTP method validation', () => {
       Effect.gen(function* () {
         const github = yield* makeGitHubTestHandler()
         const requests = [
-          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/compare/v1.0..v2.0'),
-          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/compare/main...feat'),
-          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/branches/feat%2Ffoo'),
+          HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy/compare/v1.0..v2.0'),
+          HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy/compare/main...feat'),
+          HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy/branches/feat%2Ffoo'),
         ]
 
         const statuses = yield* Effect.forEach(requests, (request) =>
-          invokeWebHandler(github.handler, request).pipe(Effect.map((res) => res.status)),
+          invokeProxyHandler(github.handler, request).pipe(Effect.map((res) => res.status)),
         )
         const forwarded = yield* Ref.get(github.captured)
 
@@ -336,16 +356,17 @@ describe('fatedb service binding header sanitization', () => {
   it.effect('strips trust-boundary and hop-by-hop headers before calling FATEDB Service Binding', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const seenHeaders: globalThis.Headers[] = []
-        const fatedbEnv = {
-          FATEDB: {
-            fetch: async (forwarded: Request): Promise<Response> => {
-              seenHeaders.push(forwarded.headers)
-              const response = await Promise.resolve(new Response('ok', { status: httpStatusOk }))
-              return response
-            },
+        const seenHeaders: Headers.Headers[] = []
+        const fatedb: FateDbFetcher = {
+          fetch: async (_input, init) => {
+            seenHeaders.push(Headers.fromInput(init?.headers))
+            const response = await Promise.resolve(
+              toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })),
+            )
+            return response
           },
         }
+        const fatedbEnv = { FATEDB: fatedb }
         const runtime = createFateDbProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
@@ -353,39 +374,37 @@ describe('fatedb service binding header sanitization', () => {
           context: makeTestGatewayContext(undefined, { host: 'fatedb-api.totto2727.dev' }),
           env: fatedbEnv,
           next: unusedNext,
-          request: new Request('https://fatedb-api.totto2727.dev/api/graphs/default/query', {
-            body: '{"query":"item(E,V)"}',
-            headers: {
+          request: HttpClientRequest.post('https://fatedb-api.totto2727.dev/api/graphs/default/query').pipe(
+            HttpClientRequest.setHeaders({
               authorization: 'Bearer spoofed-client-token',
               'cf-access-jwt-assertion': 'spoofed-jwt',
               'cf-connecting-ip': '198.51.100.1',
               connection: 'keep-alive, x-custom-hop',
-              'content-type': 'application/json',
               'x-custom-hop': 'drop-me',
               'x-forwarded-for': '198.51.100.1',
-            },
-            method: 'POST',
-          }),
+            }),
+            HttpClientRequest.bodyText('{"query":"item(E,V)"}', 'application/json'),
+          ),
         })
         const [forwardedHeaders] = seenHeaders
 
         expect(response.status).toBe(httpStatusOk)
         expect({
-          authorization: forwardedHeaders?.has('authorization'),
-          cfAccessJwt: forwardedHeaders?.has('cf-access-jwt-assertion'),
-          cfConnectingIp: forwardedHeaders?.has('cf-connecting-ip'),
-          connection: forwardedHeaders?.has('connection'),
-          contentType: forwardedHeaders?.get('content-type'),
-          xCustomHop: forwardedHeaders?.has('x-custom-hop'),
-          xForwardedFor: forwardedHeaders?.has('x-forwarded-for'),
+          authorization: forwardedHeaders?.['authorization'],
+          cfAccessJwt: forwardedHeaders?.['cf-access-jwt-assertion'],
+          cfConnectingIp: forwardedHeaders?.['cf-connecting-ip'],
+          connection: forwardedHeaders?.['connection'],
+          contentType: forwardedHeaders?.['content-type'],
+          xCustomHop: forwardedHeaders?.['x-custom-hop'],
+          xForwardedFor: forwardedHeaders?.['x-forwarded-for'],
         }).toStrictEqual({
-          authorization: false,
-          cfAccessJwt: false,
-          cfConnectingIp: false,
-          connection: false,
+          authorization: undefined,
+          cfAccessJwt: undefined,
+          cfConnectingIp: undefined,
+          connection: undefined,
           contentType: 'application/json',
-          xCustomHop: false,
-          xForwardedFor: false,
+          xCustomHop: undefined,
+          xForwardedFor: undefined,
         })
       }),
     ),

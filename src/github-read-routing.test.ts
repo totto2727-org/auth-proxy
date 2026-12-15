@@ -1,10 +1,11 @@
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Ref } from 'effect'
+import { HttpClientRequest } from 'effect/http'
 
 import {
   appInstallationToken,
   expectedBasic,
-  invokeWebHandler,
+  invokeProxyHandler,
   makeGitHubTestHandler,
   makeInstalledOwnersAppTokenLayer,
 } from '#tests/proxy-harness.ts'
@@ -13,8 +14,10 @@ import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 
 const installedOwnersHandler = makeGitHubTestHandler(makeInstalledOwnersAppTokenLayer(['totto2727-org']))
 
-const githubGraphQLRequest = (body: Record<string, unknown>): Request =>
-  new Request('https://api.github.com/graphql', { body: JSON.stringify(body), method: 'POST' })
+const githubGraphQLRequest = (body: Record<string, unknown>): HttpClientRequest.HttpClientRequest =>
+  HttpClientRequest.post('https://api.github.com/graphql').pipe(
+    HttpClientRequest.bodyText(JSON.stringify(body), 'application/json'),
+  )
 
 const repositoryQuery = 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }'
 
@@ -26,23 +29,21 @@ describe('github REST read token selection', () => {
         Effect.gen(function* () {
           const { captured, handler } = yield* installedOwnersHandler
           const requests = [
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy'),
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/actions/runs?per_page=1'),
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/commits/main/status', {
-              method: 'HEAD',
-            }),
-            new Request('https://api.github.com/orgs/totto2727-org'),
-            new Request('https://api.github.com/orgs/totto2727-org/repos'),
-            new Request('https://uploads.github.com/repos/totto2727-org/auth-proxy/releases/assets/1'),
-            new Request('https://api.github.com/repos/totto2727-dotfiles/nix'),
-            new Request('https://api.github.com/orgs/totto2727-dotfiles/repos'),
-            new Request('https://api.github.com/repos/external-org/repo/pulls'),
-            new Request('https://api.github.com/user'),
-            new Request('https://api.github.com/search/repositories?q=org:totto2727-org'),
+            HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy'),
+            HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy/actions/runs?per_page=1'),
+            HttpClientRequest.head('https://api.github.com/repos/totto2727-org/auth-proxy/commits/main/status'),
+            HttpClientRequest.get('https://api.github.com/orgs/totto2727-org'),
+            HttpClientRequest.get('https://api.github.com/orgs/totto2727-org/repos'),
+            HttpClientRequest.get('https://uploads.github.com/repos/totto2727-org/auth-proxy/releases/assets/1'),
+            HttpClientRequest.get('https://api.github.com/repos/totto2727-dotfiles/nix'),
+            HttpClientRequest.get('https://api.github.com/orgs/totto2727-dotfiles/repos'),
+            HttpClientRequest.get('https://api.github.com/repos/external-org/repo/pulls'),
+            HttpClientRequest.get('https://api.github.com/user'),
+            HttpClientRequest.get('https://api.github.com/search/repositories?q=org:totto2727-org'),
           ]
 
           const statuses = yield* Effect.forEach(requests, (request) =>
-            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+            invokeProxyHandler(handler, request).pipe(Effect.map((response) => response.status)),
           )
           const forwarded = yield* Ref.get(captured)
 
@@ -73,25 +74,22 @@ describe('github git read token selection', () => {
         Effect.gen(function* () {
           const { captured, handler } = yield* installedOwnersHandler
           const requests = [
-            new Request('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-upload-pack'),
-            new Request('https://github.com/totto2727-org/auth-proxy.git/git-upload-pack', {
-              body: 'want-allowed',
-              method: 'POST',
-            }),
-            new Request('https://github.com/totto2727-dotfiles/nix.git/info/refs?service=git-upload-pack'),
-            new Request('https://github.com/totto2727-dotfiles/nix.git/git-upload-pack', {
-              body: 'want-uninstalled',
-              method: 'POST',
-            }),
-            new Request('https://github.com/torvalds/linux.git/git-upload-pack', {
-              body: 'want-external',
-              method: 'POST',
-            }),
-            new Request('https://github.com/totto2727-org/auth-proxy/archive/refs/heads/main.tar.gz'),
+            HttpClientRequest.get('https://github.com/totto2727-org/auth-proxy.git/info/refs?service=git-upload-pack'),
+            HttpClientRequest.post('https://github.com/totto2727-org/auth-proxy.git/git-upload-pack').pipe(
+              HttpClientRequest.bodyText('want-allowed'),
+            ),
+            HttpClientRequest.get('https://github.com/totto2727-dotfiles/nix.git/info/refs?service=git-upload-pack'),
+            HttpClientRequest.post('https://github.com/totto2727-dotfiles/nix.git/git-upload-pack').pipe(
+              HttpClientRequest.bodyText('want-uninstalled'),
+            ),
+            HttpClientRequest.post('https://github.com/torvalds/linux.git/git-upload-pack').pipe(
+              HttpClientRequest.bodyText('want-external'),
+            ),
+            HttpClientRequest.get('https://github.com/totto2727-org/auth-proxy/archive/refs/heads/main.tar.gz'),
           ]
 
           const statuses = yield* Effect.forEach(requests, (request) =>
-            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+            invokeProxyHandler(handler, request).pipe(Effect.map((response) => response.status)),
           )
           const forwarded = yield* Ref.get(captured)
 
@@ -131,7 +129,7 @@ describe('github GraphQL read token selection', () => {
         ]
 
         const statuses = yield* Effect.forEach(bodies, (body) =>
-          invokeWebHandler(handler, githubGraphQLRequest(body)).pipe(Effect.map((response) => response.status)),
+          invokeProxyHandler(handler, githubGraphQLRequest(body)).pipe(Effect.map((response) => response.status)),
         )
         const forwarded = yield* Ref.get(captured)
 
@@ -157,30 +155,34 @@ describe('github write routing with installations', () => {
         Effect.gen(function* () {
           const { captured, handler } = yield* installedOwnersHandler
           const allowedRequests = [
-            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/issues', { body: '{}', method: 'POST' }),
-            new Request('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack', {
-              body: 'pack',
-              method: 'POST',
-            }),
+            HttpClientRequest.post('https://api.github.com/repos/totto2727-org/auth-proxy/issues').pipe(
+              HttpClientRequest.bodyText('{}', 'application/json'),
+            ),
+            HttpClientRequest.post('https://github.com/totto2727-org/auth-proxy.git/git-receive-pack').pipe(
+              HttpClientRequest.bodyText('pack'),
+            ),
             githubGraphQLRequest({
               query: 'mutation($owner: String!) { createIssue(input: { owner: $owner }) { clientMutationId } }',
               variables: { owner: 'totto2727-org' },
             }),
           ]
           const blockedRequests = [
-            new Request('https://api.github.com/repos/totto2727-dotfiles/nix/issues', { body: '{}', method: 'POST' }),
-            new Request('https://api.github.com/repos/external-org/repo/issues', { body: '{}', method: 'POST' }),
-            new Request('https://github.com/totto2727-dotfiles/nix.git/git-receive-pack', {
-              body: 'pack',
-              method: 'POST',
-            }),
+            HttpClientRequest.post('https://api.github.com/repos/totto2727-dotfiles/nix/issues').pipe(
+              HttpClientRequest.bodyText('{}', 'application/json'),
+            ),
+            HttpClientRequest.post('https://api.github.com/repos/external-org/repo/issues').pipe(
+              HttpClientRequest.bodyText('{}', 'application/json'),
+            ),
+            HttpClientRequest.post('https://github.com/totto2727-dotfiles/nix.git/git-receive-pack').pipe(
+              HttpClientRequest.bodyText('pack'),
+            ),
           ]
 
           const allowedStatuses = yield* Effect.forEach(allowedRequests, (request) =>
-            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+            invokeProxyHandler(handler, request).pipe(Effect.map((response) => response.status)),
           )
           const blockedStatuses = yield* Effect.forEach(blockedRequests, (request) =>
-            invokeWebHandler(handler, request).pipe(Effect.map((response) => response.status)),
+            invokeProxyHandler(handler, request).pipe(Effect.map((response) => response.status)),
           )
           const forwarded = yield* Ref.get(captured)
 

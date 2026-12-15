@@ -34,7 +34,7 @@ export const createGatewayRuntime = <Env, EnvServices>(
   },
   handleGateway: async ({ context, env, next, request }) => {
     const requestContext = buildEnvContext(env).pipe(
-      Context.add(UpstreamTransport, makeGatewayNextUpstreamTransport(next, request)),
+      Context.add(UpstreamTransport, makeGatewayNextUpstreamTransport(next)),
       Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
     )
     const response = await webHandler.handler(request, requestContext)

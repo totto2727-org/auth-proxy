@@ -9,7 +9,12 @@ import { GitHubCredentials } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { classifyGraphQLPayload, extractGraphQLTargetHints } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
-import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } from './proxy.ts'
+import {
+  forwardTextWithInjectedHeader,
+  forwardWithInjectedHeader,
+  makeDomainProxyError,
+  routesForMethods,
+} from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
@@ -297,7 +302,8 @@ const authorizeGraphQL = Effect.gen(function* () {
         }),
     }),
   )
-  return yield* forwardWithInjectedHeader({
+  return yield* forwardTextWithInjectedHeader({
+    bodyText,
     headerName: 'authorization',
     headerValue: bearerAuthHeader(token),
   })

@@ -2,7 +2,7 @@ import { describe, expect, layer } from '@effect/vitest'
 import { Array, Context, DateTime, Duration, Effect, Exit, Layer, Option, Redacted, Ref, Result, String } from 'effect'
 import { Digest, KeyFormat, SecureRandom, Signature } from 'effect/crypto'
 import { Base64Url } from 'effect/encoding'
-import { HttpClient, HttpClientResponse } from 'effect/http'
+import { HttpClient, HttpClientResponse, HttpServerResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
@@ -86,10 +86,10 @@ const githubAppTestLayer = Layer.unwrap(
             { account: { login: 'totto2727-org' }, id: 42 },
             { account: { login: 'third-party-org' }, id: 99 },
           ])
-          return HttpClientResponse.fromWeb(
-            request,
-            new Response(payload, { headers: { 'content-type': 'application/json' }, status: httpStatusOk }),
+          const response = HttpServerResponse.toWeb(
+            HttpServerResponse.text(payload, { contentType: 'application/json', status: httpStatusOk }),
           )
+          return HttpClientResponse.fromWeb(request, response)
         }
         const count = yield* Ref.updateAndGet(tokenCalls, (current) => current + callIncrement)
         const expiresAtIso = DateTime.formatIso(DateTime.makeUnsafe(oneHourMillis * count))
@@ -97,10 +97,10 @@ const githubAppTestLayer = Layer.unwrap(
           expires_at: expiresAtIso,
           token: `ghs_installation_token_${count}`,
         })
-        return HttpClientResponse.fromWeb(
-          request,
-          new Response(body, { headers: { 'content-type': 'application/json' }, status: httpStatusCreated }),
+        const response = HttpServerResponse.toWeb(
+          HttpServerResponse.text(body, { contentType: 'application/json', status: httpStatusCreated }),
         )
+        return HttpClientResponse.fromWeb(request, response)
       }),
     )
 
