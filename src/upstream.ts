@@ -177,7 +177,7 @@ export const forwardTextViaHttpClient = (
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(UpstreamTransport, Effect.map(HttpClient.HttpClient, makeUpstreamTransportFromHttpClient))
 
-const resolveGatewayBodyInit = (body: HttpBody.HttpBody): Effect.Effect<BodyInit | undefined> =>
+const resolveWebBodyInit = (body: HttpBody.HttpBody): Effect.Effect<BodyInit | undefined> =>
   Match.value(body).pipe(
     Match.tag('Empty', () => Effect.succeed(undefined)),
     Match.tag('Uint8Array', ({ body: bytes }) => Effect.succeed(new Uint8Array(bytes))),
@@ -185,27 +185,23 @@ const resolveGatewayBodyInit = (body: HttpBody.HttpBody): Effect.Effect<BodyInit
     Match.orElse(() => Effect.succeed(undefined)),
   )
 
-/*
- * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`.
- * Wrap `GatewayMiddlewareNext` in an isolated `HttpClient.HttpClient` so `UpstreamTransport` never mutates or
- * overrides `FetchHttpClient.Fetch` used by outbound GitHub API / App token calls.
- */
-const makeGatewayNextHttpClient = (continueToUpstream: GatewayMiddlewareNext): HttpClient.HttpClient =>
+export const makeWebTransportHttpClient = (
+  execute: (url: URL, init: RequestInit & { duplex?: 'half' }) => Promise<Response>,
+): HttpClient.HttpClient =>
   HttpClient.make((request, url, signal) =>
     Effect.gen(function* () {
       const headers = Headers.remove(request.headers, 'content-length')
-      const body = yield* resolveGatewayBodyInit(request.body)
+      const body = yield* resolveWebBodyInit(request.body)
       const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
         ? { body, duplex: 'half', headers, method: request.method, signal }
         : { headers, method: request.method, signal }
-      const gatewayRequest = new Request(url, init)
       const response = yield* Effect.tryPromise({
         catch: (cause) =>
           new HttpClientError.HttpClientError({
             reason: new HttpClientError.TransportError({ cause, request }),
           }),
         try: async () => {
-          const upstream = await continueToUpstream(gatewayRequest)
+          const upstream = await execute(url, init)
           return upstream
         },
       })
@@ -213,5 +209,17 @@ const makeGatewayNextHttpClient = (continueToUpstream: GatewayMiddlewareNext): H
     }),
   )
 
+/*
+ * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`.
+ * Wrap `GatewayMiddlewareNext` in an isolated `HttpClient.HttpClient` so `UpstreamTransport` never mutates or
+ * overrides `FetchHttpClient.Fetch` used by outbound GitHub API / App token calls.
+ */
 export const makeGatewayNextUpstreamTransport = (continueToUpstream: GatewayMiddlewareNext): UpstreamTransportShape =>
-  makeUpstreamTransportFromHttpClient(makeGatewayNextHttpClient(continueToUpstream))
+  makeUpstreamTransportFromHttpClient(
+    makeWebTransportHttpClient(async (url, init) => {
+      // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
+      const gatewayRequest = new Request(url, init)
+      const response = await continueToUpstream(gatewayRequest)
+      return response
+    }),
+  )
