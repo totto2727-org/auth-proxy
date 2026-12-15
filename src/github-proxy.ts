@@ -1,4 +1,4 @@
-import { Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
+import { Array, Effect, Match, Option, Predicate, Redacted, Schema, String } from 'effect'
 import type { Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerRequest } from 'effect/http'
@@ -20,8 +20,6 @@ import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
 const emptyBufferLength = 0
-const zeroCount = 0
-const singleOwnerCount = 1
 const restWriteMethods: HttpMethod.HttpMethod[] = ['POST', 'PUT', 'PATCH', 'DELETE']
 
 const resolveNodeOwnerQuery = `query ResolveNodeOwner($id: ID!) {
@@ -132,7 +130,7 @@ const resolveGraphQLMutationOwner = (
     const hints = yield* extractGraphQLTargetHints(bodyBytes)
     const owners = new Set<string>(hints.owners)
 
-    if (hints.nodeIds.length > zeroCount) {
+    if (Array.isReadonlyArrayNonEmpty(hints.nodeIds)) {
       const readToken = yield* publicReadonlyToken
       const resolvedNodeOwners = yield* Effect.forEach(hints.nodeIds, (nodeId) =>
         resolveGraphQLNodeOwner(nodeId, readToken, policy.githubApiBaseUrl).pipe(
@@ -152,15 +150,18 @@ const resolveGraphQLMutationOwner = (
       })
     }
 
-    const uniqueOwners = [...owners]
-    const [singleOwner] = uniqueOwners
-    if (uniqueOwners.length !== singleOwnerCount || Predicate.isNullish(singleOwner)) {
+    const [singleOwner, ...extraOwners] = [...owners]
+    if (Predicate.isNullish(singleOwner)) {
       return yield* Effect.fail(
         makeDomainProxyError.ProxyForbidden({
-          reason:
-            uniqueOwners.length === zeroCount
-              ? 'Could not determine target owner for GitHub GraphQL mutation'
-              : 'GitHub GraphQL mutation targeting multiple owners is blocked',
+          reason: 'Could not determine target owner for GitHub GraphQL mutation',
+        }),
+      )
+    }
+    if (Array.isReadonlyArrayNonEmpty(extraOwners)) {
+      return yield* Effect.fail(
+        makeDomainProxyError.ProxyForbidden({
+          reason: 'GitHub GraphQL mutation targeting multiple owners is blocked',
         }),
       )
     }
@@ -271,11 +272,11 @@ const selectGraphQLReadToken = (
      * Only a query targeting a single explicit owner (without unresolved node IDs or mixed owners) selects the App
      * token. Cross-owner queries, external owners, and node-ID lookups fall back to `GH_PUBLIC_READONLY_TOKEN`.
      */
-    const [singleOwner] = hints.owners
+    const [singleOwner, ...extraOwners] = hints.owners
     if (
-      hints.nodeIds.length === zeroCount &&
-      hints.owners.length === singleOwnerCount &&
-      Predicate.isNotNullish(singleOwner)
+      Array.isReadonlyArrayEmpty(hints.nodeIds) &&
+      Predicate.isNotNullish(singleOwner) &&
+      Array.isReadonlyArrayEmpty(extraOwners)
     ) {
       return yield* selectReadTokenForOwner(singleOwner)
     }

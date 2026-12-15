@@ -26,7 +26,6 @@ const emptyHints: GraphQLTargetHints = {
   owners: [],
 }
 
-const singleOperationCount = 1
 const textDecoder = new TextDecoder()
 
 const VariablesRecord = Schema.Record(Schema.String, Schema.Unknown)
@@ -79,17 +78,16 @@ const selectOperation = (
     return Result.fail('GraphQL document contains no operations')
   }
   if (Predicate.isNotNullish(operationName) && !String.isEmpty(String.trim(operationName))) {
-    const matched = Array.filter(operations, (op) => op.name?.value === operationName)
-    const [selected] = matched
-    if (matched.length !== singleOperationCount || Predicate.isNullish(selected)) {
+    const [selected, ...extraMatches] = Array.filter(operations, (op) => op.name?.value === operationName)
+    if (Predicate.isNullish(selected) || Array.isReadonlyArrayNonEmpty(extraMatches)) {
       return Result.fail(`Ambiguous or missing GraphQL operationName: ${operationName}`)
     }
     return Result.succeed(selected)
   }
-  if (operations.length > singleOperationCount) {
+  const [single, ...extraOperations] = operations
+  if (Array.isReadonlyArrayNonEmpty(extraOperations)) {
     return Result.fail('Multiple GraphQL operations without operationName')
   }
-  const [single] = operations
   return Predicate.isNotNullish(single)
     ? Result.succeed(single)
     : Result.fail('GraphQL document contains no operations')

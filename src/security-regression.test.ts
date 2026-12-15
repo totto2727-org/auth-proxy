@@ -31,8 +31,6 @@ import { createGitHubProxyRuntime } from './workers/github-runtime.ts'
 import { createMonidProxyRuntime } from './workers/monid-runtime.ts'
 import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
 
-const zeroCalls = 0
-
 const isPureReadQuery = (result: ReturnType<typeof classifyGraphQLDocument>): boolean =>
   Match.value(result).pipe(
     Match.tag('PureReadQuery', () => true),
@@ -134,7 +132,7 @@ describe('gatewayAuth enforcement across split workers', () => {
         expect(unauthGatewayResponses.map((res) => res.status)).toStrictEqual(
           unauthGatewayResponses.map(() => httpStatusForbidden),
         )
-        expect(nextCalls).toHaveLength(zeroCalls)
+        expect(nextCalls).toStrictEqual([])
       }),
     ),
   )
@@ -289,8 +287,8 @@ describe('path traversal, accountId, and HTTP method validation', () => {
           httpStatusMethodNotAllowed,
           httpStatusForbidden,
         ])
-        expect(yield* Ref.get(browser.captured)).toHaveLength(zeroCalls)
-        expect(yield* Ref.get(github.captured)).toHaveLength(zeroCalls)
+        expect(yield* Ref.get(browser.captured)).toStrictEqual([])
+        expect(yield* Ref.get(github.captured)).toStrictEqual([])
       }),
     ),
   )
