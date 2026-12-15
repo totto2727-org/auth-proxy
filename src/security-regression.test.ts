@@ -1,29 +1,27 @@
-import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Match, Option, Ref } from 'effect'
-import { Headers, HttpClientRequest, HttpServerResponse } from 'effect/http'
+import { Effect, Match, Ref } from 'effect'
+import { HttpClientRequest, HttpServerResponse } from 'effect/http'
+import type { Headers } from 'effect/http'
 
 import {
   appInstallationToken,
-  asyncValue,
   cloudflareBrowserTestEnv,
   context7TestEnv,
   githubTestEnv,
+  invokeGateway,
   invokeProxyHandler,
+  invokeRuntimeFetch,
   makeCloudflareBrowserTestHandler,
   makeGitHubTestHandler,
   makeInstalledOwnersAppTokenLayer,
+  makeMockFateDbFetcher,
   makeTestGatewayContext,
   monidTestEnv,
   postJsonRequest,
   projektorTestEnv,
   runPromise,
-  toWebRequest,
-  toWebResponse,
 } from '#tests/proxy-harness.ts'
 
-import type { FateDbFetcher } from './fatedb-proxy.ts'
-import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { classifyGraphQLDocument } from './graphql.ts'
 import {
   httpStatusForbidden,
@@ -44,39 +42,6 @@ const isPureReadQuery = (result: ReturnType<typeof classifyGraphQLDocument>): bo
     Match.exhaustive,
   )
 
-const unusedNext: GatewayMiddlewareNext = async () =>
-  asyncValue(toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusOk })))
-
-const invokeFetch = <Env>(
-  runtime: AuthProxyRuntime<Env>,
-  request: HttpClientRequest.HttpClientRequest,
-  env: Env,
-): Effect.Effect<Response> =>
-  Effect.gen(function* () {
-    const webRequest = yield* toWebRequest(request)
-    return yield* runPromise(async () => {
-      const response = await runtime.handleFetch(webRequest, env)
-      return response
-    })
-  })
-
-const invokeGw = <Env>(
-  runtime: AuthProxyRuntime<Env>,
-  input: {
-    context: GatewayMiddlewareContext
-    env: Env
-    next: GatewayMiddlewareNext
-    request: HttpClientRequest.HttpClientRequest
-  },
-): Effect.Effect<Response> =>
-  Effect.gen(function* () {
-    const webRequest = yield* toWebRequest(input.request)
-    return yield* runPromise(async () => {
-      const response = await runtime.handleGateway({ ...input, request: webRequest })
-      return response
-    })
-  })
-
 describe('gatewayAuth enforcement across split workers', () => {
   it.effect('blocks direct fetch, null/blank-claim identity, and blank Gateway metadata across split Workers', () =>
     Effect.scoped(
@@ -95,20 +60,25 @@ describe('gatewayAuth enforcement across split workers', () => {
         )
 
         const nextCalls: string[] = []
-        const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
-          nextCalls.push(forwarded.url)
-          return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-        }
+        const trackingNext = (forwarded: { url: string }): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+          Effect.sync(() => {
+            nextCalls.push(forwarded.url)
+            return HttpServerResponse.text('ok', { status: httpStatusOk })
+          })
 
         const directFetchResponses = yield* Effect.all([
-          invokeFetch(
+          invokeRuntimeFetch(
             githubRuntime,
             HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy'),
             githubTestEnv,
           ),
-          invokeFetch(context7Runtime, HttpClientRequest.get('https://context7.com/api/v1/search'), context7TestEnv),
-          invokeFetch(monidRuntime, HttpClientRequest.get('https://api.monid.ai/v1/monitors'), monidTestEnv),
-          invokeFetch(
+          invokeRuntimeFetch(
+            context7Runtime,
+            HttpClientRequest.get('https://context7.com/api/v1/search'),
+            context7TestEnv,
+          ),
+          invokeRuntimeFetch(monidRuntime, HttpClientRequest.get('https://api.monid.ai/v1/monitors'), monidTestEnv),
+          invokeRuntimeFetch(
             projektorRuntime,
             HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
             projektorTestEnv,
@@ -116,27 +86,26 @@ describe('gatewayAuth enforcement across split workers', () => {
         ])
 
         const unauthGatewayResponses = yield* Effect.all([
-          invokeGw(projektorRuntime, {
-            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none())), {
-              host: 'projektor-api.totto2727.dev',
-            }),
+          invokeGateway({
+            context: makeTestGatewayContext({ host: 'projektor-api.totto2727.dev', identity: 'none' }),
             env: projektorTestEnv,
             next: trackingNext,
             request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+            runtime: projektorRuntime,
           }),
-          invokeGw(projektorRuntime, {
-            context: makeTestGatewayContext(async () => asyncValue({ email: '   ' }), {
-              host: 'projektor-api.totto2727.dev',
-            }),
+          invokeGateway({
+            context: makeTestGatewayContext({ host: 'projektor-api.totto2727.dev', identity: 'blank' }),
             env: projektorTestEnv,
             next: trackingNext,
             request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+            runtime: projektorRuntime,
           }),
-          invokeGw(githubRuntime, {
-            context: makeTestGatewayContext(undefined, { accountId: '   ', host: 'api.github.com', policyId: '' }),
+          invokeGateway({
+            context: makeTestGatewayContext({ accountId: '   ', host: 'api.github.com', policyId: '' }),
             env: githubTestEnv,
             next: trackingNext,
             request: HttpClientRequest.get('https://api.github.com/repos/totto2727-org/auth-proxy'),
+            runtime: githubRuntime,
           }),
         ])
 
@@ -159,17 +128,17 @@ describe('gateway host and TLS SNI binding', () => {
         const runtime = createProjektorProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
-        const hostMismatch = yield* invokeGw(runtime, {
-          context: makeTestGatewayContext(undefined, { host: 'github.com' }),
+        const hostMismatch = yield* invokeGateway({
+          context: makeTestGatewayContext({ host: 'github.com' }),
           env: projektorTestEnv,
-          next: unusedNext,
           request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+          runtime,
         })
-        const sniMismatch = yield* invokeGw(runtime, {
-          context: makeTestGatewayContext(undefined, { host: 'projektor-api.totto2727.dev', sni: 'context7.com' }),
+        const sniMismatch = yield* invokeGateway({
+          context: makeTestGatewayContext({ host: 'projektor-api.totto2727.dev', sni: 'context7.com' }),
           env: projektorTestEnv,
-          next: unusedNext,
           request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+          runtime,
         })
 
         expect([hostMismatch.status, sniMismatch.status]).toStrictEqual([httpStatusForbidden, httpStatusForbidden])
@@ -345,20 +314,20 @@ describe('fatedb service binding header sanitization', () => {
     Effect.scoped(
       Effect.gen(function* () {
         const seenHeaders: Headers.Headers[] = []
-        const fatedb: FateDbFetcher = {
-          fetch: async (_input, init) => {
-            seenHeaders.push(Headers.fromInput(init?.headers))
-            return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-          },
+        const fatedbEnv = {
+          FATEDB: makeMockFateDbFetcher((forwarded) =>
+            Effect.sync(() => {
+              seenHeaders.push(forwarded.headers)
+              return HttpServerResponse.text('ok', { status: httpStatusOk })
+            }),
+          ),
         }
-        const fatedbEnv = { FATEDB: fatedb }
         const runtime = createFateDbProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
-        const response = yield* invokeGw(runtime, {
-          context: makeTestGatewayContext(undefined, { host: 'fatedb-api.totto2727.dev' }),
+        const response = yield* invokeGateway({
+          context: makeTestGatewayContext({ host: 'fatedb-api.totto2727.dev' }),
           env: fatedbEnv,
-          next: unusedNext,
           request: HttpClientRequest.post('https://fatedb-api.totto2727.dev/api/graphs/default/query').pipe(
             HttpClientRequest.setHeaders({
               authorization: 'Bearer spoofed-client-token',
@@ -370,6 +339,7 @@ describe('fatedb service binding header sanitization', () => {
             }),
             HttpClientRequest.bodyText('{"query":"item(E,V)"}', 'application/json'),
           ),
+          runtime,
         })
         const [forwardedHeaders] = seenHeaders
 

@@ -1,12 +1,10 @@
-import type { GatewayMiddlewareContext } from '@cloudflare/zt-types'
-import { Array, Context, Effect, Layer, Match, Option, Predicate, Redacted, Ref, Schema, Stream, String } from 'effect'
+import { Array, Context, Effect, Layer, Option, Redacted, Ref, Schema, String } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import {
   HttpClient,
   HttpClientRequest,
-  HttpClientResponse,
   HttpEffect,
   HttpRouter,
   HttpServerRequest,
@@ -44,63 +42,36 @@ import { dispatchGitHubProxyRequest, GitHubProxyRouterLive } from '#src/workers/
 import { MonidProxyRouterLive } from '#src/workers/monid-runtime.ts'
 import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 
-// Shared test harness for the 6 split proxy Worker tests. It is imported only by `*.test.ts` files.
-const httpsPort = 443
-const testSourcePort = 50_000
+import { makeMockClientResponse, readHttpBodyText, runPromise } from './gateway-boundary.ts'
 
-// oxlint-disable-next-line typescript/require-await -- Satisfies Promise-returning Cloudflare Gateway test callback contracts without dummy await.
-export const asyncValue = async <A>(value: A): Promise<A> => value
+export {
+  invokeGateway,
+  invokeRuntimeFetch,
+  makeMockClientResponse,
+  makeMockFateDbFetcher,
+  makeTestGatewayContext,
+  readHttpBodyText,
+  runPromise,
+} from './gateway-boundary.ts'
+export type {
+  CapturedGatewayNext,
+  GatewayResponseSnapshot,
+  InvokeGatewayOptions,
+  TestGatewayContextOptions,
+} from './gateway-boundary.ts'
 
-// oxlint-disable-next-line typescript/require-await -- Satisfies Promise-returning Cloudflare Gateway test callback contracts without dummy await.
-export const asyncThrow = async (error: unknown): Promise<never> => {
-  throw error
-}
-
-export const makeTestGatewayContext = (
-  identityFn: GatewayMiddlewareContext['identity'] = async () => asyncValue({ email: 'agent@totto2727.dev' }),
-  overrides?: Partial<Pick<GatewayMiddlewareContext, 'accountId' | 'host' | 'policyId' | 'sni' | 'uri'>>,
-): GatewayMiddlewareContext => {
-  const base: GatewayMiddlewareContext = {
-    accountId: overrides?.accountId ?? 'test-account',
-    devicePosture: async () => asyncValue({ checks: { passed: [] } }),
-    domainCategories: [],
-    dstIp: '1.1.1.1',
-    dstPort: httpsPort,
-    host: overrides?.host ?? 'fatedb-api.totto2727.dev',
-    identity: identityFn,
-    networkProtocol: 'tcp',
-    policyId: overrides?.policyId ?? '00000000-0000-0000-0000-000000000000',
-    srcIp: '10.0.0.1',
-    srcPort: testSourcePort,
-    uri: overrides?.uri ?? 'https://fatedb-api.totto2727.dev/api/graphs',
-  }
-  return Predicate.isNotNullish(overrides?.sni) ? { ...base, sni: overrides.sni } : base
-}
-
-export const GatewayAuthAllow: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, {
-  verifyAuthenticated: () => Effect.void,
-})
-
-export const githubTestEnv: GitHubConfigEnv = {
-  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
-}
-
+export const githubTestEnv: GitHubConfigEnv = { GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token' }
 export const cloudflareBrowserTestEnv: CloudflareBrowserConfigEnv = {
   CLOUDFLARE_ACCOUNT_ID: 'acct-1',
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
 }
+export const context7TestEnv: Context7ConfigEnv = { CONTEXT7_API_KEY: 'ctx7-token' }
+export const monidTestEnv: MonidConfigEnv = { MONID_API_KEY: 'monid-token' }
+export const projektorTestEnv: ProjektorConfigEnv = { PROJEKTOR_API_TOKEN: 'projektor-token' }
 
-export const context7TestEnv: Context7ConfigEnv = {
-  CONTEXT7_API_KEY: 'ctx7-token',
-}
-
-export const monidTestEnv: MonidConfigEnv = {
-  MONID_API_KEY: 'monid-token',
-}
-
-export const projektorTestEnv: ProjektorConfigEnv = {
-  PROJEKTOR_API_TOKEN: 'projektor-token',
-}
+export const GatewayAuthAllow: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, {
+  verifyAuthenticated: () => Effect.void,
+})
 
 export interface CapturedForward {
   url: string
@@ -113,68 +84,8 @@ export type ProxyTestHandler = (
   request: HttpClientRequest.HttpClientRequest,
 ) => Effect.Effect<HttpServerResponse.HttpServerResponse>
 
-export const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
-  Effect.promise(async () => {
-    const result = await thunk()
-    return result
-  })
-
-export const toWebRequest = (request: HttpClientRequest.HttpClientRequest): Effect.Effect<Request> => {
-  const serverRequest = HttpServerRequest.fromClientRequest(request)
-  return HttpServerRequest.toWeb(serverRequest.modify({ url: serverRequest.originalUrl })).pipe(Effect.orDie)
-}
-
-export const toWebResponse = (response: HttpServerResponse.HttpServerResponse): Response =>
-  HttpServerResponse.toWeb(response)
-
-export const readServerResponseText = (response: HttpServerResponse.HttpServerResponse): Effect.Effect<string> =>
-  runPromise(async () => {
-    const text = await HttpServerResponse.toWeb(response).text()
-    return text
-  })
-
 export const postJsonRequest = (url: string, payload: unknown): HttpClientRequest.HttpClientRequest =>
   HttpClientRequest.post(url).pipe(HttpClientRequest.bodyText(JSON.stringify(payload), 'application/json'))
-
-export const resolveFetchInputUrl = (input: RequestInfo | URL): string => {
-  if (Predicate.isString(input)) {
-    return input
-  }
-  if (input instanceof URL) {
-    return input.toString()
-  }
-  return input.url
-}
-
-const drainReadableStream = async (
-  reader: ReadableStreamDefaultReader<unknown>,
-  decoder: TextDecoder,
-): Promise<string> => {
-  const chunk = await reader.read()
-  if (chunk.done) {
-    return decoder.decode()
-  }
-  const head = chunk.value instanceof Uint8Array ? decoder.decode(chunk.value, { stream: true }) : ''
-  const tail = await drainReadableStream(reader, decoder)
-  return `${head}${tail}`
-}
-
-export const readFetchInitBody = async (body: BodyInit | null | undefined): Promise<string> => {
-  if (Predicate.isNullish(body)) {
-    return ''
-  }
-  if (Predicate.isString(body)) {
-    return body
-  }
-  if (body instanceof Uint8Array) {
-    return new TextDecoder().decode(body)
-  }
-  if (body instanceof ReadableStream) {
-    const text = await drainReadableStream(body.getReader(), new TextDecoder())
-    return text
-  }
-  return ''
-}
 
 export const invokeProxyHandler = (
   handler: ProxyTestHandler,
@@ -204,14 +115,8 @@ const makeEffectProxyHandler = <R>(
     }
   })
 
-const GraphQLVariablesIdStruct = Schema.Struct({
-  id: Schema.optional(Schema.String),
-})
-
-const GraphQLNodeVariablesSchema = Schema.Struct({
-  variables: Schema.optional(GraphQLVariablesIdStruct),
-})
-
+const GraphQLVariablesIdStruct = Schema.Struct({ id: Schema.optional(Schema.String) })
+const GraphQLNodeVariablesSchema = Schema.Struct({ variables: Schema.optional(GraphQLVariablesIdStruct) })
 const decodeGraphQLNodeVariables = Schema.decodeUnknownOption(Schema.fromJsonString(GraphQLNodeVariablesSchema))
 
 const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string, unknown> => {
@@ -224,25 +129,19 @@ const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string,
   return { data: { node: undefined } }
 }
 
-const mockGraphQLHttpClient = HttpClient.make((request) => {
-  const bodyText = Match.value(request.body).pipe(
-    Match.tag('Uint8Array', ({ body }) => new TextDecoder().decode(body)),
-    Match.tag('Raw', ({ body }) => (Predicate.isString(body) ? body : '')),
-    Match.orElse(() => ''),
-  )
-  const parsed = decodeGraphQLNodeVariables(bodyText)
-  const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
-  const payload = resolveMockNodeOwnerPayload(nodeId)
-  const webResponse = toWebResponse(HttpServerResponse.jsonUnsafe(payload, { status: httpStatusOk }))
-  return Effect.succeed(HttpClientResponse.fromWeb(request, webResponse))
-})
+const mockGraphQLHttpClient = HttpClient.make((request) =>
+  readHttpBodyText(request.body).pipe(
+    Effect.map((bodyText) => {
+      const parsed = decodeGraphQLNodeVariables(bodyText)
+      const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
+      const payload = resolveMockNodeOwnerPayload(nodeId)
+      return makeMockClientResponse(request, HttpServerResponse.jsonUnsafe(payload, { status: httpStatusOk }))
+    }),
+  ),
+)
 
 export const appInstallationToken = 'ghs_app_installation_token'
 
-/*
- * Test double for the App installations: it issues `appInstallationToken` only for allowed owners listed in
- * `installedOwners`, like `GitHubAppTokenProviderLive` after it resolves `GET /app/installations`.
- */
 export const makeInstalledOwnersAppTokenLayer = (
   installedOwners: string[],
 ): Layer.Layer<GitHubAppTokenProvider, never, AuthProxyPolicy> =>
@@ -350,17 +249,7 @@ export const makeGitHubTestHandler = (
 const makeCapturingHttpClient = (captured: Ref.Ref<CapturedForward[]>): HttpClient.HttpClient =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
-      const bodyText = yield* Match.value(request.body).pipe(
-        Match.tag('Uint8Array', ({ body }) => Effect.succeed(new TextDecoder().decode(body))),
-        Match.tag('Raw', ({ body }) => Effect.succeed(Predicate.isString(body) ? body : '')),
-        Match.tag('Stream', ({ stream }) =>
-          Stream.runCollect(stream).pipe(
-            Effect.map((chunks) => Array.map(chunks, (chunk) => new TextDecoder().decode(chunk)).join('')),
-            Effect.orElseSucceed(() => ''),
-          ),
-        ),
-        Match.orElse(() => Effect.succeed('')),
-      )
+      const bodyText = yield* readHttpBodyText(request.body)
       const entry: CapturedForward = {
         authorization: request.headers['authorization'],
         bodyText,
@@ -368,8 +257,10 @@ const makeCapturingHttpClient = (captured: Ref.Ref<CapturedForward[]>): HttpClie
         url: request.url,
       }
       yield* Ref.update(captured, (items) => [...items, entry])
-      const webResponse = toWebResponse(HttpServerResponse.text('cloudflare-upstream-ok', { status: httpStatusOk }))
-      return HttpClientResponse.fromWeb(request, webResponse)
+      return makeMockClientResponse(
+        request,
+        HttpServerResponse.text('cloudflare-upstream-ok', { status: httpStatusOk }),
+      )
     }),
   )
 
@@ -439,12 +330,7 @@ export const makeCloudflareBrowserTestHandler = (
       ),
     )
     yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
-    return {
-      captured,
-      handler,
-      invokeWithMethod,
-      runtime,
-    }
+    return { captured, handler, invokeWithMethod, runtime }
   })
 
 export const makeCloudflareBrowserGatewayTestRuntime = (

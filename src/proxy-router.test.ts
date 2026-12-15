@@ -1,32 +1,26 @@
-import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
-import { Data, Effect, Option, Ref } from 'effect'
-import { Headers, HttpClientRequest, HttpServerResponse } from 'effect/http'
+import { Effect, Ref } from 'effect'
+import { HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
-  asyncThrow,
-  asyncValue,
   cloudflareBrowserTestEnv,
   expectedBasic,
+  invokeGateway,
   invokeProxyHandler,
+  invokeRuntimeFetch,
   makeCloudflareBrowserGatewayTestRuntime,
   makeCloudflareBrowserTestHandler,
   makeContext7TestHandler,
   makeGitHubTestHandler,
+  makeMockFateDbFetcher,
   makeMonidTestHandler,
   makeProjektorTestHandler,
   makeTestGatewayContext,
   postJsonRequest,
   projektorTestEnv,
-  readFetchInitBody,
-  resolveFetchInputUrl,
   runPromise,
-  toWebRequest,
-  toWebResponse,
 } from '#tests/proxy-harness.ts'
 
-import type { FateDbFetcher } from './fatedb-proxy.ts'
-import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { createFateDbProxyRuntime } from './workers/fatedb-runtime.ts'
 import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
@@ -35,64 +29,10 @@ const firstIndex = 0
 const zeroCalls = 0
 const singleCall = 1
 
-class TestIdentityLookupError extends Data.TaggedError('TestIdentityLookupError')<{
-  message: string
-}> {}
-
-interface InvokeGatewayInput<Env> {
-  context?: GatewayMiddlewareContext | undefined
-  env: Env
-  next: GatewayMiddlewareNext
-  request: HttpClientRequest.HttpClientRequest
-  runtime: AuthProxyRuntime<Env>
-}
-
-const invokeGateway = <Env>({
-  context,
-  env,
-  next,
-  request,
-  runtime,
-}: InvokeGatewayInput<Env>): Effect.Effect<Response> =>
-  Effect.gen(function* () {
-    const webRequest = yield* toWebRequest(request)
-    return yield* runPromise(async () => {
-      const response = await runtime.handleGateway({
-        context: context ?? makeTestGatewayContext(),
-        env,
-        next,
-        request: webRequest,
-      })
-      return response
-    })
-  })
-
-const invokeRuntimeFetch = <Env>(
-  runtime: AuthProxyRuntime<Env>,
-  request: HttpClientRequest.HttpClientRequest,
-  env: Env,
-): Effect.Effect<Response> =>
-  Effect.gen(function* () {
-    const webRequest = yield* toWebRequest(request)
-    return yield* runPromise(async () => {
-      const response = await runtime.handleFetch(webRequest, env)
-      return response
-    })
-  })
-
 const makeFateDbRequest = (): HttpClientRequest.HttpClientRequest =>
   HttpClientRequest.post('https://fatedb-api.totto2727.dev/api/graphs/default/query').pipe(
     HttpClientRequest.bodyText('{"query":"item(E, V)"}', 'application/json'),
   )
-
-const readResponseText = (response: Response): Effect.Effect<string> =>
-  runPromise(async () => {
-    const text = await response.text()
-    return text
-  })
-
-const unusedGatewayNext: GatewayMiddlewareNext = async () =>
-  asyncValue(toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })))
 
 const makeAuthedRequest = (url: string, method: 'GET' | 'POST'): HttpClientRequest.HttpClientRequest =>
   HttpClientRequest.make(method)(url).pipe(HttpClientRequest.setHeader('authorization', 'Bearer dummy-client-token'))
@@ -180,25 +120,23 @@ describe('gateway middleware streaming', () => {
         )
 
         const response = yield* invokeGateway({
-          context: makeTestGatewayContext(undefined, { host: 'projektor-api.totto2727.dev' }),
+          context: makeTestGatewayContext({ host: 'projektor-api.totto2727.dev' }),
           env: projektorTestEnv,
-          next: async (forwardedRequest) => {
-            capturedNext.authorization = forwardedRequest.headers.get('authorization') ?? undefined
-            capturedNext.bodyText = await forwardedRequest.text()
-            return toWebResponse(
-              HttpServerResponse.text(responsePayload, {
+          next: (forwarded) =>
+            Effect.sync(() => {
+              capturedNext.authorization = forwarded.headers['authorization']
+              capturedNext.bodyText = forwarded.bodyText
+              return HttpServerResponse.text(responsePayload, {
                 contentType: 'application/json',
                 status: httpStatusOk,
-              }),
-            )
-          },
+              })
+            }),
           request,
           runtime,
         })
-        const responseText = yield* readResponseText(response)
 
         expect(response.status).toBe(httpStatusOk)
-        expect(responseText).toBe(responsePayload)
+        expect(response.bodyText).toBe(responsePayload)
         expect(capturedNext.authorization).toBe('Bearer projektor-token')
         expect(capturedNext.bodyText).toBe(chunkPayload)
       }),
@@ -431,12 +369,11 @@ describe('auth-proxy-cloudflare-browser worker', () => {
         Effect.gen(function* () {
           const { captured, runtime } = yield* makeCloudflareBrowserGatewayTestRuntime()
           const nextCalls: string[] = []
-          const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
-            nextCalls.push(forwarded.url)
-            return asyncValue(
-              toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })),
-            )
-          }
+          const trackingNext = (forwarded: { url: string }): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+            Effect.sync(() => {
+              nextCalls.push(forwarded.url)
+              return HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })
+            })
 
           const directFetchRes = yield* invokeRuntimeFetch(
             runtime,
@@ -444,7 +381,7 @@ describe('auth-proxy-cloudflare-browser worker', () => {
             cloudflareBrowserTestEnv,
           )
           const unauthGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none()))),
+            context: makeTestGatewayContext({ identity: 'none' }),
             env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),
@@ -458,13 +395,12 @@ describe('auth-proxy-cloudflare-browser worker', () => {
             runtime,
           })
           const allowedRes = yield* invokeGateway({
-            context: makeTestGatewayContext(undefined, { host: 'browser-api.totto2727.dev' }),
+            context: makeTestGatewayContext({ host: 'browser-api.totto2727.dev' }),
             env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),
             runtime,
           })
-          const responseText = yield* readResponseText(allowedRes)
           const forwarded = yield* Ref.get(captured)
 
           expect([
@@ -482,26 +418,10 @@ describe('auth-proxy-cloudflare-browser worker', () => {
               url: 'https://api.cloudflare.com/client/v4/accounts/acct-1/browser-rendering/markdown?cacheTTL=60',
             },
           ])
-          expect(responseText).toBe('cloudflare-upstream-ok')
+          expect(allowedRes.bodyText).toBe('cloudflare-upstream-ok')
         }),
       ),
   )
-})
-
-const makeMockFateDbFetcher = (
-  captured: { authorization: string | undefined; bodyText: string; method: string; url: string }[],
-): FateDbFetcher => ({
-  fetch: async (input, init) => {
-    const headers = Headers.fromInput(init?.headers)
-    const bodyText = await readFetchInitBody(init?.body)
-    captured.push({
-      authorization: headers['authorization'],
-      bodyText,
-      method: init?.method ?? 'GET',
-      url: resolveFetchInputUrl(input),
-    })
-    return toWebResponse(HttpServerResponse.text('fatedb-response', { status: httpStatusOk }))
-  },
 })
 
 describe('auth-proxy-fatedb worker', () => {
@@ -511,7 +431,19 @@ describe('auth-proxy-fatedb worker', () => {
       Effect.scoped(
         Effect.gen(function* () {
           const captured: { authorization: string | undefined; bodyText: string; method: string; url: string }[] = []
-          const fatedbEnv = { FATEDB: makeMockFateDbFetcher(captured) }
+          const fatedbEnv = {
+            FATEDB: makeMockFateDbFetcher((forwarded) =>
+              Effect.sync(() => {
+                captured.push({
+                  authorization: forwarded.headers['authorization'],
+                  bodyText: forwarded.bodyText,
+                  method: forwarded.method,
+                  url: forwarded.url,
+                })
+                return HttpServerResponse.text('fatedb-response', { status: httpStatusOk })
+              }),
+            ),
+          }
           const runtime = createFateDbProxyRuntime()
           yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
@@ -522,25 +454,20 @@ describe('auth-proxy-fatedb worker', () => {
           )
           const directFetchRes = yield* invokeRuntimeFetch(runtime, makeFateDbRequest(), fatedbEnv)
           const unauthenticatedGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none()))),
+            context: makeTestGatewayContext({ identity: 'none' }),
             env: fatedbEnv,
-            next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
           const failedIdentityGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () =>
-              asyncThrow(new TestIdentityLookupError({ message: 'identity lookup failed' })),
-            ),
+            context: makeTestGatewayContext({ identity: 'throw' }),
             env: fatedbEnv,
-            next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
           const otherHostGatewayRes = yield* invokeGateway({
             context: makeTestGatewayContext(),
             env: fatedbEnv,
-            next: unusedGatewayNext,
             request: HttpClientRequest.get('https://github.com/totto2727-org/auth-proxy'),
             runtime,
           })
@@ -549,11 +476,9 @@ describe('auth-proxy-fatedb worker', () => {
           const authenticatedGatewayRes = yield* invokeGateway({
             context: makeTestGatewayContext(),
             env: fatedbEnv,
-            next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
-          const responseText = yield* readResponseText(authenticatedGatewayRes)
 
           expect([
             health.status,
@@ -578,7 +503,7 @@ describe('auth-proxy-fatedb worker', () => {
             method: 'POST',
             url: 'https://fatedb-api.totto2727.dev/api/graphs/default/query',
           })
-          expect(responseText).toBe('fatedb-response')
+          expect(authenticatedGatewayRes.bodyText).toBe('fatedb-response')
         }),
       ),
   )

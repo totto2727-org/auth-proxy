@@ -2,43 +2,27 @@ import { describe, expect, it } from '@effect/vitest'
 import { Array, Effect, Layer, Match, Predicate, Ref, Stream } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import {
-  FetchHttpClient,
-  HttpBody,
-  HttpClient,
-  HttpClientRequest,
-  HttpClientResponse,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from 'effect/http'
+import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 
 import {
   appInstallationToken,
-  asyncValue,
   GatewayAuthAllow,
   githubTestEnv,
+  invokeGateway,
   invokeProxyHandler,
   makeGitHubTestHandler,
+  makeMockClientResponse,
   makeTestGatewayContext,
   runPromise,
-  toWebRequest,
-  toWebResponse,
 } from '#tests/proxy-harness.ts'
-import type { ProxyTestHandler } from '#tests/proxy-harness.ts'
+import type { CapturedGatewayNext, ProxyTestHandler } from '#tests/proxy-harness.ts'
 
-import { UpstreamTransportFromGatewayNext } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { makeGitHubCredentialsLayer } from './github-credentials.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
 import { authProxyRouterConfig } from './router.ts'
-import {
-  GatewayNextFetch,
-  makeGatewayNextFetch,
-  UpstreamTransport,
-  UpstreamTransportFromHttpClient,
-} from './upstream.ts'
+import { UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
 import {
   createGitHubProxyRuntime,
   dispatchGitHubProxyRequest,
@@ -48,15 +32,6 @@ import {
 const queryJson = JSON.stringify({ query: 'query { viewer { login } }' })
 
 const encodeWithUtf8Bom = (text: string): Uint8Array<ArrayBuffer> => new TextEncoder().encode(`\uFEFF${text}`)
-
-const readRequestText = (request: Request | undefined): Effect.Effect<string> =>
-  runPromise(async () => {
-    if (Predicate.isNullish(request)) {
-      return ''
-    }
-    const text = await request.text()
-    return text
-  })
 
 const decodeClientBody = (request: HttpClientRequest.HttpClientRequest | undefined): string =>
   Predicate.isNullish(request)
@@ -86,8 +61,10 @@ const readStreamClientBody = (
 
 const makeCapturingHttpClient = (captured: Ref.Ref<HttpClientRequest.HttpClientRequest[]>): HttpClient.HttpClient =>
   HttpClient.make((request) => {
-    const okResponse = toWebResponse(HttpServerResponse.text('upstream-ok', { status: httpStatusOk }))
-    const clientResponse = HttpClientResponse.fromWeb(request, okResponse)
+    const clientResponse = makeMockClientResponse(
+      request,
+      HttpServerResponse.text('upstream-ok', { status: httpStatusOk }),
+    )
     return Ref.update(captured, (items) => [...items, request]).pipe(Effect.as(clientResponse))
   })
 
@@ -147,40 +124,6 @@ const makeBomGraphQLClientRequest = (contentType?: string): HttpClientRequest.Ht
       })
 }
 
-const forwardThroughGatewayTransport = (
-  clientRequest: HttpClientRequest.HttpClientRequest,
-): Effect.Effect<{ bodyUsedBeforeForward: boolean; forwardedBody: string }> =>
-  Effect.gen(function* () {
-    const originalRequest = yield* toWebRequest(clientRequest)
-    const captured: Request[] = []
-    const gatewayFetch = makeGatewayNextFetch(async (forwarded) => {
-      captured.push(forwarded)
-      return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-    })
-    const gatewayLayer = UpstreamTransportFromGatewayNext.pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides FetchHttpClient for UpstreamTransportFromGatewayNext.
-      Layer.provide(FetchHttpClient.layer),
-    )
-    const bodyUsedBeforeForward = originalRequest.bodyUsed
-    const serverRequest = HttpServerRequest.fromWeb(originalRequest)
-    yield* Effect.flatMap(UpstreamTransport, (transport) =>
-      transport.forward({
-        headers: serverRequest.headers,
-        request: serverRequest,
-        targetUrl: new URL(originalRequest.url),
-      }),
-    ).pipe(
-      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides UpstreamTransportFromGatewayNext.
-      Effect.provide(gatewayLayer),
-      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides per-request GatewayNextFetch.
-      Effect.provideService(GatewayNextFetch, gatewayFetch),
-      Effect.orDie,
-    )
-    const [forwarded] = captured
-    const forwardedBody = yield* readRequestText(forwarded)
-    return { bodyUsedBeforeForward, forwardedBody }
-  })
-
 describe('graphql request.text forwarding via gateway next()', () => {
   it.effect('strips stale content-length and preserves application/json for UTF-8 BOM payloads', () =>
     Effect.scoped(
@@ -188,41 +131,44 @@ describe('graphql request.text forwarding via gateway next()', () => {
         const runtime = createGitHubProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
 
-        const forwardedRequests: Request[] = []
-        const next = async (request: Request): Promise<Response> => {
-          forwardedRequests.push(request)
-          return asyncValue(toWebResponse(HttpServerResponse.text('gateway-ok', { status: httpStatusOk })))
-        }
-        const context = makeTestGatewayContext(undefined, {
+        const forwardedRequests: CapturedGatewayNext[] = []
+        const captureNext = (forwarded: CapturedGatewayNext): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+          Effect.sync(() => {
+            forwardedRequests.push(forwarded)
+            return HttpServerResponse.text('gateway-ok', { status: httpStatusOk })
+          })
+        const context = makeTestGatewayContext({
           host: 'api.github.com',
           sni: 'api.github.com',
           uri: 'https://api.github.com/graphql',
         })
-        const reqWith = yield* toWebRequest(makeBomGraphQLClientRequest('application/json'))
-        const reqWithout = yield* toWebRequest(makeBomGraphQLClientRequest())
 
-        const resWith = yield* runPromise(async () => {
-          const response = await runtime.handleGateway({ context, env: githubTestEnv, next, request: reqWith })
-          return response
+        const resWith = yield* invokeGateway({
+          context,
+          env: githubTestEnv,
+          next: captureNext,
+          request: makeBomGraphQLClientRequest('application/json'),
+          runtime,
         })
-        const resWithout = yield* runPromise(async () => {
-          const response = await runtime.handleGateway({ context, env: githubTestEnv, next, request: reqWithout })
-          return response
+        const resWithout = yield* invokeGateway({
+          context,
+          env: githubTestEnv,
+          next: captureNext,
+          request: makeBomGraphQLClientRequest(),
+          runtime,
         })
         const [firstForwarded, secondForwarded] = forwardedRequests
-        const firstBody = yield* readRequestText(firstForwarded)
-        const secondBody = yield* readRequestText(secondForwarded)
 
         expect([resWith.status, resWithout.status]).toStrictEqual([httpStatusOk, httpStatusOk])
-        expect([firstBody, secondBody]).toStrictEqual([queryJson, queryJson])
-        expect([
-          firstForwarded?.headers.has('content-length'),
-          secondForwarded?.headers.has('content-length'),
-        ]).toStrictEqual([false, false])
-        expect([
-          firstForwarded?.headers.get('content-type'),
-          secondForwarded?.headers.get('content-type'),
-        ]).toStrictEqual(['application/json', 'application/json'])
+        expect([firstForwarded?.bodyText, secondForwarded?.bodyText]).toStrictEqual([queryJson, queryJson])
+        expect([firstForwarded?.headers['content-length'], secondForwarded?.headers['content-length']]).toStrictEqual([
+          undefined,
+          undefined,
+        ])
+        expect([firstForwarded?.headers['content-type'], secondForwarded?.headers['content-type']]).toStrictEqual([
+          'application/json',
+          'application/json',
+        ])
       }),
     ),
   )
@@ -256,55 +202,46 @@ describe('graphql request.text forwarding via HttpClient', () => {
 })
 
 describe('non-graphql streaming and graphql fail-closed invariants', () => {
-  it.effect('forwards non-GraphQL POST bodies via Gateway next() without consuming originalRequest.body', () =>
-    Effect.gen(function* () {
-      const restPayload = JSON.stringify({ title: 'Streamed issue' })
-      const gitPackPayload = '001e# service=git-receive-pack\n0000'
-      const restResult = yield* forwardThroughGatewayTransport(
-        HttpClientRequest.post('https://api.github.com/repos/totto2727-org/auth-proxy/issues').pipe(
-          HttpClientRequest.bodyText(restPayload, 'application/json'),
-        ),
-      )
-      const gitResult = yield* forwardThroughGatewayTransport(
-        HttpClientRequest.post('https://github.com/totto2727-org/auth-proxy/git-receive-pack').pipe(
-          HttpClientRequest.bodyText(gitPackPayload, 'application/x-git-receive-pack-request'),
-        ),
-      )
-
-      expect(restResult).toStrictEqual({ bodyUsedBeforeForward: false, forwardedBody: restPayload })
-      expect(gitResult).toStrictEqual({ bodyUsedBeforeForward: false, forwardedBody: gitPackPayload })
-    }),
-  )
-
   it.effect('forwards non-GraphQL POST bodies via HttpClient as an unconsumed stream', () =>
     Effect.gen(function* () {
       const restPayload = JSON.stringify({ title: 'Streamed issue' })
+      const gitPackPayload = '001e# service=git-receive-pack\n0000'
       const captured = yield* Ref.make<HttpClientRequest.HttpClientRequest[]>([])
       const clientLayer = Layer.succeed(HttpClient.HttpClient, makeCapturingHttpClient(captured))
       const transportLayer = UpstreamTransportFromHttpClient.pipe(
         // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides capturing HttpClient.
         Layer.provide(clientLayer),
       )
-      const webRequest = yield* toWebRequest(
+      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides UpstreamTransportFromHttpClient.
+      const transport = yield* Effect.provide(UpstreamTransport, transportLayer)
+
+      const restReq = HttpServerRequest.fromClientRequest(
         HttpClientRequest.post('https://api.github.com/repos/totto2727-org/auth-proxy/issues').pipe(
           HttpClientRequest.bodyText(restPayload, 'application/json'),
         ),
       )
-      const serverRequest = HttpServerRequest.fromWeb(webRequest)
-      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides UpstreamTransportFromHttpClient.
-      const transport = yield* Effect.provide(UpstreamTransport, transportLayer)
+      const gitReq = HttpServerRequest.fromClientRequest(
+        HttpClientRequest.post('https://github.com/totto2727-org/auth-proxy/git-receive-pack').pipe(
+          HttpClientRequest.bodyText(gitPackPayload, 'application/x-git-receive-pack-request'),
+        ),
+      )
       yield* transport.forward({
-        headers: serverRequest.headers,
-        request: serverRequest,
-        targetUrl: new URL(webRequest.url),
+        headers: restReq.headers,
+        request: restReq,
+        targetUrl: new URL('https://api.github.com/repos/totto2727-org/auth-proxy/issues'),
+      })
+      yield* transport.forward({
+        headers: gitReq.headers,
+        request: gitReq,
+        targetUrl: new URL('https://github.com/totto2727-org/auth-proxy/git-receive-pack'),
       })
 
-      const [capturedReq] = yield* Ref.get(captured)
-      const bodyUsedBeforeStreamRead = webRequest.bodyUsed
-      const streamResult = yield* readStreamClientBody(capturedReq)
+      const [capturedRest, capturedGit] = yield* Ref.get(captured)
+      const restStream = yield* readStreamClientBody(capturedRest)
+      const gitStream = yield* readStreamClientBody(capturedGit)
 
-      expect(bodyUsedBeforeStreamRead).toBe(false)
-      expect(streamResult).toStrictEqual({ isStream: true, text: restPayload })
+      expect(restStream).toStrictEqual({ isStream: true, text: restPayload })
+      expect(gitStream).toStrictEqual({ isStream: true, text: gitPackPayload })
     }),
   )
 
