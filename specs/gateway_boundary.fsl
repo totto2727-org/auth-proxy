@@ -1,7 +1,8 @@
 // Formal specification of the hardened Cloudflare Zero Trust Gateway + 6-Worker auth-proxy boundary.
 // Mirrors the post-fix implementation 1-to-1:
 // - infra/cloudflare/src/zero-trust-gateway-auth-proxy.ts (Do Not Inspect on http.conn.hostname,
-//   6 Forward policies binding http.conn.hostname == http.request.host per host pair)
+//   6 Forward policies routing on L7 http.request.host because Gateway rejects mixing
+//   http.conn.hostname and http.request.host in Forward rules with code 2091)
 // - src/gateway-middleware.ts (createGatewayRuntime: handleGateway vs handleFetch)
 // - src/gateway-auth.ts (verifyAuthenticated: accountId, policyId, host/SNI match, non-empty identity claims)
 // - src/router.ts (makeHostProxyRouter enforces GatewayAuth before every matched host handler)
@@ -66,7 +67,7 @@ spec GatewayBoundary {
     ensures outcome == BypassedNoInspect
   }
 
-  // infra Forward policies require exact per-host SNI and Host match; worker also checks context.host & context.sni.
+  // Gateway Forward routes on L7 http.request.host; Worker GatewayAuth enforces context.host & context.sni equality.
   @requirement("REQ-GW-002", "Gateway Forward decrypts allowlisted SNI and routes to the matching service Worker")
   action gateway_forward_dispatch(
     sni: HostGroup,
