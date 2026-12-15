@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Option } from 'effect'
 import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { FateDbBinding, fatedbRoutes, makeFateDbFetch } from '#src/fatedb-proxy.ts'
+import { FateDbBinding, fatedbRoutes, makeFateDbFetch, requireFateDbBindingMiddleware } from '#src/fatedb-proxy.ts'
 import type { FateDbFetcher } from '#src/fatedb-proxy.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -14,19 +14,19 @@ export interface FateDbProxyRuntimeEnv {
   FATEDB?: FateDbFetcher | undefined
 }
 
-export type FateDbProxyRouteServices = Context.Service.Identifier<typeof FateDbBinding> | HttpClient.HttpClient
-
 export class FateDbProxyRouter extends Context.Service<
   FateDbProxyRouter,
-  HostProxyRouterShape<FateDbProxyRouteServices>
+  HostProxyRouterShape<HttpClient.HttpClient>
 >()('auth-proxy/FateDbProxyRouter') {}
 
 export const FateDbProxyRouterLive: Layer.Layer<FateDbProxyRouter> = Layer.effect(
   FateDbProxyRouter,
   Effect.gen(function* () {
-    const fatedbHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))
+    const fatedbHandler = (yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))).pipe(
+      requireFateDbBindingMiddleware,
+    )
 
-    return yield* makeHostProxyRouter<FateDbProxyRouteServices>({
+    return yield* makeHostProxyRouter<HttpClient.HttpClient>({
       'fatedb-api.totto2727.dev': fatedbHandler,
     })
   }),
@@ -45,8 +45,10 @@ export const createFateDbProxyRuntime = (): AuthProxyRuntime<FateDbProxyRuntimeE
   )
 
   return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchFateDbProxyRequest, staticAppLayer), (env) =>
-    Context.make(FateDbBinding, Option.fromNullishOr(env.FATEDB)).pipe(
-      Context.add(FetchHttpClient.Fetch, makeFateDbFetch(env.FATEDB)),
-    ),
+    Option.match(Option.fromNullishOr(env.FATEDB), {
+      onNone: () => Context.empty(),
+      onSome: (fatedb) =>
+        Context.make(FateDbBinding, fatedb).pipe(Context.add(FetchHttpClient.Fetch, makeFateDbFetch(fatedb))),
+    }),
   )
 }

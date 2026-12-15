@@ -371,9 +371,17 @@ describe('fatedb service binding header sanitization', () => {
             HttpClientRequest.bodyText('{"query":"item(E,V)"}', 'application/json'),
           ),
         })
+        const missingBindingRes = yield* invokeGw(runtime, {
+          context: makeTestGatewayContext(undefined, { host: 'fatedb-api.totto2727.dev' }),
+          env: { FATEDB: undefined },
+          next: unusedNext,
+          request: HttpClientRequest.post('https://fatedb-api.totto2727.dev/api/graphs/default/query').pipe(
+            HttpClientRequest.bodyText('{"query":"item(E,V)"}', 'application/json'),
+          ),
+        })
         const [forwardedHeaders] = seenHeaders
 
-        expect(response.status).toBe(httpStatusOk)
+        expect([response.status, missingBindingRes.status]).toStrictEqual([httpStatusOk, httpStatusInternalServerError])
         expect({
           authorization: forwardedHeaders?.['authorization'],
           cfAccessJwt: forwardedHeaders?.['cf-access-jwt-assertion'],
