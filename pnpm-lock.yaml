@@ -224,8 +224,8 @@ importers:
         specifier: ^0.1.0
         version: 0.1.0
       '@totto2727/oxlint':
-        specifier: ^0.7.0
-        version: 0.7.0(vite-plus@1.9.0(@types/node@24.19.4)(@vitest/ui@5.1.2)(typescript@7.0.2)(yaml@2.9.1))
+        specifier: ^0.10.0
+        version: 0.10.0(vite-plus@1.9.0(@types/node@24.19.4)(@vitest/ui@5.1.2)(typescript@7.0.2)(yaml@2.9.1))
       '@tsconfig/node-ts':
         specifier: ^23.6.5
         version: 23.6.5
@@ -1060,8 +1060,8 @@ packages:
   '@totto2727/gitignore-patterns@0.1.0':
     resolution: {integrity: sha512-hg8SkhlD4pDixWp3EDcsTTXkXM2KKR7H5Xl+ypqC0tced1Z7n3OG+rgBXkemOsgvYBP+TykpKztPyOrAi7ogRA==}
 
-  '@totto2727/oxlint@0.7.0':
-    resolution: {integrity: sha512-W1bgAGSWYv0WhTua0wVe3RgIIeiz3QMemk6BbvGCSZgI5TvjluEa+uBjBsPbA3/tYi0hk+1FioXUQAZwj5cy9Q==}
+  '@totto2727/oxlint@0.10.0':
+    resolution: {integrity: sha512-HS8Q0U+a+Nxp4tzddN8XxUHnnw3Ofeu/WdRqH7v1fsKrmen0gecWPDaIjFKRRQn2ihSVLdx0ixpDsy1UU8E8Xw==}
     engines: {node: '>=24'}
 
   '@tsconfig/node-ts@23.6.5':
@@ -2496,7 +2496,7 @@ snapshots:
     dependencies:
       ignore: 7.0.17
 
-  '@totto2727/oxlint@0.7.0(vite-plus@1.9.0(@types/node@24.19.4)(@vitest/ui@5.1.2)(typescript@7.0.2)(yaml@2.9.1))':
+  '@totto2727/oxlint@0.10.0(vite-plus@1.9.0(@types/node@24.19.4)(@vitest/ui@5.1.2)(typescript@7.0.2)(yaml@2.9.1))':
     dependencies:
       '@oxlint/plugins': 1.96.0
       effect: 4.2.0

@@ -7,9 +7,9 @@ catalog:
 minimumReleaseAge: 1440
 minimumReleaseAgeStrict: true
 
-# User-authorized exception for freshly published @totto2727/oxlint 0.7.0 (remove after 24h).
+# User-authorized exception for freshly published @totto2727/oxlint 0.10.0 (remove after 24h).
 minimumReleaseAgeExclude:
-  - '@totto2727/oxlint@0.7.0'
+  - '@totto2727/oxlint@0.10.0'
 
 # Vite+ requires its matching Vite core and Vitest versions.
 overrides:

@@ -3,20 +3,18 @@
 // - Host allowlist: fatedb-api.totto2727.dev
 // - Middleware: requireGatewayAuthMiddleware (GatewayAuthDeny on direct fetch)
 // - Header sanitization: internalServiceBindingHeaderPolicy (hop-by-hop + cf-* + true-client-ip + client auth + host/forwarded)
-// - Egress: Cloudflare Service Binding env.FATEDB.fetch(...) without injecting tokens or calling Gateway next()
+// - Egress: required Cloudflare Service Binding env.FATEDB.fetch(...) without injecting tokens or calling Gateway next()
 
 @requirement("REQ-FDB-000", "auth-proxy-fatedb GatewayAuth enforcement, Service Binding isolation, and trust-boundary header sanitization")
 spec FateDbProxy {
   enum Phase { Idle, Handled }
   enum Host { HFateDb, HOther }
-  enum BindingState { BindingPresent, BindingMissing }
-  enum Outcome { Pending, ForwardedToBinding, Denied403, ConfigErr500 }
+  enum Outcome { Pending, ForwardedToBinding, Denied403 }
 
   state {
     phase: Phase,
     host: Host,
     gw_authed: Bool,
-    binding_state: BindingState,
     called_next: Bool,
     upstream_has_client_auth: Bool,
     upstream_has_client_host: Bool,
@@ -29,7 +27,6 @@ spec FateDbProxy {
     phase = Idle
     host = HFateDb
     gw_authed = true
-    binding_state = BindingPresent
     called_next = false
     upstream_has_client_auth = false
     upstream_has_client_host = false
@@ -38,17 +35,15 @@ spec FateDbProxy {
     outcome = Pending
   }
 
-  @requirement("REQ-FDB-001", "Verify GatewayAuth and FATEDB binding before forwarding sanitized request to env.FATEDB.fetch")
+  @requirement("REQ-FDB-001", "Verify GatewayAuth before forwarding sanitized request to required env.FATEDB.fetch")
   action handle_request(
     req_host: Host,
-    authed: Bool,
-    binding: BindingState
+    authed: Bool
   ) {
     requires phase == Idle
     phase = Handled
     host = req_host
     gw_authed = authed
-    binding_state = binding
     called_next = false
     upstream_has_client_auth = false
     upstream_has_client_host = false
@@ -58,11 +53,7 @@ spec FateDbProxy {
     if req_host != HFateDb or not authed {
       outcome = Denied403
     } else {
-      if binding == BindingMissing {
-        outcome = ConfigErr500
-      } else {
-        outcome = ForwardedToBinding
-      }
+      outcome = ForwardedToBinding
     }
     ensures phase == Handled
     ensures not called_next
@@ -76,10 +67,10 @@ spec FateDbProxy {
     ensures phase == Idle
   }
 
-  @requirement("REQ-FDB-SEC-001", "FateDB forwarding requires matched host, verified GatewayAuth, and present FATEDB binding")
+  @requirement("REQ-FDB-SEC-001", "FateDB forwarding requires matched host and verified GatewayAuth")
   invariant AuthBeforeBinding {
     (phase == Handled and outcome == ForwardedToBinding) => (
-      host == HFateDb and gw_authed and binding_state == BindingPresent
+      host == HFateDb and gw_authed
     )
   }
 
@@ -99,10 +90,5 @@ spec FateDbProxy {
   @requirement("REQ-FDB-001", "Authenticated FateDB Service Binding forwarding is reachable")
   reachable ReachFateDbForward {
     phase == Handled and outcome == ForwardedToBinding
-  }
-
-  @requirement("REQ-FDB-001", "Missing FATEDB binding returns 500 fail-closed")
-  reachable ReachMissingBinding500 {
-    phase == Handled and binding_state == BindingMissing and outcome == ConfigErr500
   }
 }

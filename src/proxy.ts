@@ -57,18 +57,20 @@ export interface ForwardWithHeaderInput {
   headerName: string
   headerValue: string
   stripHeaders?: string[] | undefined
-  bodyOverride?: Uint8Array | undefined
 }
 
-export const forwardWithInjectedHeader = ({
-  bodyOverride,
+export interface ForwardTextWithHeaderInput extends ForwardWithHeaderInput {
+  bodyText: string
+}
+
+const prepareForwardRequest = ({
   headerName,
   headerValue,
   stripHeaders,
 }: ForwardWithHeaderInput): Effect.Effect<
-  HttpServerResponse.HttpServerResponse,
-  DomainProxyError | UpstreamError,
-  HttpServerRequest.HttpServerRequest | UpstreamTransport
+  { headers: Headers.Headers; request: HttpServerRequest.HttpServerRequest; targetUrl: URL },
+  DomainProxyError,
+  HttpServerRequest.HttpServerRequest
 > =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest
@@ -80,13 +82,34 @@ export const forwardWithInjectedHeader = ({
     const headersToStrip = stripHeaders ?? [headerName]
     const cleaned = Array.reduce(headersToStrip, sanitized, (acc, key) => Headers.remove(acc, key))
     const headers = Headers.set(cleaned, headerName, headerValue)
+    return { headers, request, targetUrl: targetUrl.value }
+  })
+
+export const forwardWithInjectedHeader = (
+  input: ForwardWithHeaderInput,
+): Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  DomainProxyError | UpstreamError,
+  HttpServerRequest.HttpServerRequest | UpstreamTransport
+> =>
+  Effect.gen(function* () {
+    const prepared = yield* prepareForwardRequest(input)
     const transport = yield* UpstreamTransport
-    return yield* transport.forward({
-      bodyOverride,
-      headers,
-      request,
-      targetUrl: targetUrl.value,
-    })
+    return yield* transport.forward(prepared)
+  })
+
+export const forwardTextWithInjectedHeader = ({
+  bodyText,
+  ...headerInput
+}: ForwardTextWithHeaderInput): Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  DomainProxyError | UpstreamError,
+  HttpServerRequest.HttpServerRequest | UpstreamTransport
+> =>
+  Effect.gen(function* () {
+    const prepared = yield* prepareForwardRequest(headerInput)
+    const transport = yield* UpstreamTransport
+    return yield* transport.forwardText({ ...prepared, bodyText })
   })
 
 export const catchProxyRouteErrorsMiddleware =

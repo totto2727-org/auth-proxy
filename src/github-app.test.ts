@@ -2,8 +2,10 @@ import { describe, expect, layer } from '@effect/vitest'
 import { Array, Context, DateTime, Duration, Effect, Exit, Layer, Option, Redacted, Ref, Result, String } from 'effect'
 import { Digest, KeyFormat, SecureRandom, Signature } from 'effect/crypto'
 import { Base64Url } from 'effect/encoding'
-import { HttpClient, HttpClientResponse } from 'effect/http'
+import { HttpClient, HttpServerResponse } from 'effect/http'
 import { TestClock } from 'effect/testing'
+
+import { makeMockClientResponse } from '#tests/proxy-harness.ts'
 
 import { createGitHubAppJwt, GitHubAppTokenProvider, GitHubAppTokenProviderLive } from './github-app.ts'
 import { makeGitHubCredentialsLayer } from './github-credentials.ts'
@@ -86,9 +88,9 @@ const githubAppTestLayer = Layer.unwrap(
             { account: { login: 'totto2727-org' }, id: 42 },
             { account: { login: 'third-party-org' }, id: 99 },
           ])
-          return HttpClientResponse.fromWeb(
+          return makeMockClientResponse(
             request,
-            new Response(payload, { headers: { 'content-type': 'application/json' }, status: httpStatusOk }),
+            HttpServerResponse.text(payload, { contentType: 'application/json', status: httpStatusOk }),
           )
         }
         const count = yield* Ref.updateAndGet(tokenCalls, (current) => current + callIncrement)
@@ -97,9 +99,9 @@ const githubAppTestLayer = Layer.unwrap(
           expires_at: expiresAtIso,
           token: `ghs_installation_token_${count}`,
         })
-        return HttpClientResponse.fromWeb(
+        return makeMockClientResponse(
           request,
-          new Response(body, { headers: { 'content-type': 'application/json' }, status: httpStatusCreated }),
+          HttpServerResponse.text(body, { contentType: 'application/json', status: httpStatusCreated }),
         )
       }),
     )

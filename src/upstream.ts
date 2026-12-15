@@ -1,7 +1,7 @@
 import type { GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Array, Context, Data, Effect, Layer, Option, Predicate, Record, Result } from 'effect'
-import { HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
-import type { Headers, HttpMethod, HttpServerRequest } from 'effect/http'
+import { Context, Data, Effect, Layer, Option } from 'effect'
+import { Headers, HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
+import type { FetchHttpClient, HttpMethod, HttpServerRequest } from 'effect/http'
 
 import { hopByHopSanitizePolicy, sanitizeHeaders } from './headers.ts'
 
@@ -24,25 +24,34 @@ export interface ForwardOptions {
   request: HttpServerRequest.HttpServerRequest
   targetUrl: URL
   headers: Headers.Headers
-  bodyOverride?: Uint8Array | undefined
+}
+
+export interface ForwardTextOptions extends ForwardOptions {
+  bodyText: string
 }
 
 export interface UpstreamTransportShape {
   forward: (options: ForwardOptions) => Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError>
+  forwardText: (options: ForwardTextOptions) => Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError>
 }
 
 export class UpstreamTransport extends Context.Service<UpstreamTransport, UpstreamTransportShape>()(
   'auth-proxy/UpstreamTransport',
 ) {}
 
+export const GatewayNextFetch =
+  Context.Service<Context.Service.Shape<typeof FetchHttpClient.Fetch>>('auth-proxy/GatewayNextFetch')
+
+export const denyDirectGatewayFetch: Effect.Effect<never, UpstreamError> = Effect.fail(
+  makeUpstreamError.UpstreamForbidden({
+    reason: 'Direct fetch upstream forwarding is disabled; use Cloudflare Gateway',
+  }),
+)
+
 // Default fail-closed transport for direct fetch() invocations that have no Gateway next() binding.
 export const UpstreamTransportDeny: Layer.Layer<UpstreamTransport> = Layer.succeed(UpstreamTransport, {
-  forward: () =>
-    Effect.fail(
-      makeUpstreamError.UpstreamForbidden({
-        reason: 'Direct fetch upstream forwarding is disabled; use Cloudflare Gateway',
-      }),
-    ),
+  forward: () => denyDirectGatewayFetch,
+  forwardText: () => denyDirectGatewayFetch,
 })
 
 const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
@@ -75,121 +84,104 @@ const toHttpMethod = (method: string): Option.Option<HttpMethod.HttpMethod> => {
   return Option.none()
 }
 
-const buildOutgoingBody = (
-  request: HttpServerRequest.HttpServerRequest,
-  bodyOverride: Uint8Array | undefined,
-): HttpBody.HttpBody => {
-  if (!methodHasBody(request.method)) {
-    return HttpBody.empty
+const resolveMethod = (method: string): Effect.Effect<HttpMethod.HttpMethod, UpstreamError> => {
+  const resolved = toHttpMethod(method)
+  if (Option.isNone(resolved)) {
+    return Effect.fail(
+      makeUpstreamError.UpstreamMethodNotAllowed({
+        reason: `HTTP method ${method} is not supported by proxy`,
+      }),
+    )
   }
-  if (Predicate.isNotNullish(bodyOverride)) {
-    return HttpBody.uint8Array(bodyOverride)
-  }
-  return HttpBody.stream(request.stream)
+  return Effect.succeed(resolved.value)
+}
+
+const executeOutgoing = (
+  client: HttpClient.HttpClient,
+  outgoing: HttpClientRequest.HttpClientRequest,
+  targetUrl: URL,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError> =>
+  client.execute(outgoing).pipe(
+    Effect.mapError((cause) =>
+      makeUpstreamError.UpstreamFailure({
+        cause,
+        message: `Upstream request to ${targetUrl.host} failed`,
+      }),
+    ),
+    Effect.map((upstreamResponse) =>
+      HttpServerResponse.stream(upstreamResponse.stream, {
+        headers: stripHopByHopHeaders(upstreamResponse.headers),
+        status: upstreamResponse.status,
+      }),
+    ),
+  )
+
+const buildStreamingOutgoingRequest = (
+  method: HttpMethod.HttpMethod,
+  { headers, request, targetUrl }: ForwardOptions,
+): HttpClientRequest.HttpClientRequest => {
+  const sanitized = stripHopByHopHeaders(headers)
+  const body = methodHasBody(method) ? HttpBody.stream(request.stream, sanitized['content-type']) : HttpBody.empty
+  return HttpClientRequest.make(method)(targetUrl.toString()).pipe(
+    HttpClientRequest.setHeaders(sanitized),
+    HttpClientRequest.setBody(body),
+  )
+}
+
+const buildTextOutgoingRequest = (
+  method: HttpMethod.HttpMethod,
+  { bodyText, headers, targetUrl }: ForwardTextOptions,
+): HttpClientRequest.HttpClientRequest => {
+  const sanitized = stripHopByHopHeaders(headers)
+  const contentType = sanitized['content-type'] ?? 'application/json'
+  const headersWithoutContentLength = Headers.remove(sanitized, 'content-length')
+  return HttpClientRequest.make(method)(targetUrl.toString()).pipe(
+    HttpClientRequest.setHeaders(headersWithoutContentLength),
+    HttpClientRequest.setBody(HttpBody.text(bodyText, contentType)),
+  )
+}
+
+export const makeUpstreamTransportFromHttpClient = (client: HttpClient.HttpClient): UpstreamTransportShape => {
+  const forward = Effect.fn('UpstreamTransport.forward')(function* (options: ForwardOptions) {
+    const method = yield* resolveMethod(options.request.method)
+    return yield* executeOutgoing(client, buildStreamingOutgoingRequest(method, options), options.targetUrl)
+  })
+  const forwardText = Effect.fn('UpstreamTransport.forwardText')(function* (options: ForwardTextOptions) {
+    const method = yield* resolveMethod(options.request.method)
+    return yield* executeOutgoing(client, buildTextOutgoingRequest(method, options), options.targetUrl)
+  })
+  return { forward, forwardText }
 }
 
 export const makeForwardViaHttpClient: Effect.Effect<
   (options: ForwardOptions) => Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError>,
   never,
   HttpClient.HttpClient
-> = Effect.gen(function* () {
-  const client = yield* HttpClient.HttpClient
-  return Effect.fn('UpstreamTransport.forward')(function* ({
-    bodyOverride,
-    headers,
-    request,
-    targetUrl,
-  }: ForwardOptions) {
-    const resolvedMethod = toHttpMethod(request.method)
-    if (Option.isNone(resolvedMethod)) {
-      return yield* Effect.fail(
-        makeUpstreamError.UpstreamMethodNotAllowed({
-          reason: `HTTP method ${request.method} is not supported by proxy`,
-        }),
-      )
-    }
-    const sanitized = stripHopByHopHeaders(headers)
-    const outgoing = HttpClientRequest.make(resolvedMethod.value)(targetUrl.toString()).pipe(
-      HttpClientRequest.setHeaders(sanitized),
-      HttpClientRequest.setBody(buildOutgoingBody(request, bodyOverride)),
-    )
-    const upstreamResponse = yield* client.execute(outgoing).pipe(
-      Effect.mapError((cause) =>
-        makeUpstreamError.UpstreamFailure({
-          cause,
-          message: `Upstream request to ${targetUrl.host} failed`,
-        }),
-      ),
-    )
-    return HttpServerResponse.stream(upstreamResponse.stream, {
-      headers: stripHopByHopHeaders(upstreamResponse.headers),
-      status: upstreamResponse.status,
-    })
-  })
-})
+> = Effect.map(HttpClient.HttpClient, (client) => makeUpstreamTransportFromHttpClient(client).forward)
 
 export const forwardViaHttpClient = (
   options: ForwardOptions,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError, HttpClient.HttpClient> =>
-  Effect.flatMap(makeForwardViaHttpClient, (forward) => forward(options))
+  Effect.flatMap(HttpClient.HttpClient, (client) => makeUpstreamTransportFromHttpClient(client).forward(options))
+
+export const forwardTextViaHttpClient = (
+  options: ForwardTextOptions,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, UpstreamError, HttpClient.HttpClient> =>
+  Effect.flatMap(HttpClient.HttpClient, (client) => makeUpstreamTransportFromHttpClient(client).forwardText(options))
 
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
-  Layer.effect(
-    UpstreamTransport,
-    Effect.map(makeForwardViaHttpClient, (forward) => ({ forward })),
-  )
+  Layer.effect(UpstreamTransport, Effect.map(HttpClient.HttpClient, makeUpstreamTransportFromHttpClient))
 
-const toStringHeaderEntries = (headers: Headers.Headers): [string, string][] =>
-  Array.filterMap(Record.toEntries(headers), ([key, value]) =>
-    Predicate.isString(value) ? Result.succeed([key, value] as [string, string]) : Result.failVoid,
-  )
-
-const resolveGatewayBody = (
-  method: string,
-  bodyOverride: Uint8Array | undefined,
-  originalRequest: Request,
-): BodyInit | undefined => {
-  if (!methodHasBody(method)) {
-    return undefined
+/*
+ * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`.
+ * Adapt `GatewayMiddlewareNext` into `FetchHttpClient.Fetch` at this single boundary so `FetchHttpClient` handles
+ * body encoding, streaming, `duplex`, `signal`, `TransportError`, and `HttpClientResponse.fromWeb` uniformly.
+ */
+export const makeGatewayNextFetch =
+  (continueToUpstream: GatewayMiddlewareNext): Context.Service.Shape<typeof FetchHttpClient.Fetch> =>
+  async (input, init) => {
+    // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
+    const request = new Request(input, init)
+    const response = await continueToUpstream(request)
+    return response
   }
-  if (Predicate.isNotNullish(bodyOverride)) {
-    return new Uint8Array(bodyOverride)
-  }
-  return originalRequest.body ?? undefined
-}
-
-// Cloudflare Gateway Forward requires calling next(request) at most once with a native Request.
-// Traffic traverses Gateway egress and TLS without buffering the request or response stream.
-export const makeGatewayNextUpstreamTransport = (
-  continueToUpstream: GatewayMiddlewareNext,
-  originalRequest: Request,
-): UpstreamTransportShape => ({
-  forward: ({ bodyOverride, headers, request }) => {
-    const resolvedMethod = toHttpMethod(request.method)
-    if (Option.isNone(resolvedMethod)) {
-      return Effect.fail(
-        makeUpstreamError.UpstreamMethodNotAllowed({
-          reason: `HTTP method ${request.method} is not supported by proxy`,
-        }),
-      )
-    }
-    const sanitized = stripHopByHopHeaders(headers)
-    const nativeHeaders = new globalThis.Headers(toStringHeaderEntries(sanitized))
-    const body = resolveGatewayBody(resolvedMethod.value, bodyOverride, originalRequest)
-    const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
-      ? { body, duplex: 'half', headers: nativeHeaders, method: resolvedMethod.value }
-      : { headers: nativeHeaders, method: resolvedMethod.value }
-    const forwarded = new Request(originalRequest.url, init)
-    return Effect.tryPromise({
-      catch: (cause) =>
-        makeUpstreamError.UpstreamFailure({
-          cause,
-          message: 'Cloudflare Gateway next() forwarding failed',
-        }),
-      try: async () => {
-        const response = await continueToUpstream(forwarded)
-        return response
-      },
-    }).pipe(Effect.map((response) => HttpServerResponse.raw(response)))
-  },
-})

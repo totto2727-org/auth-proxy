@@ -1,14 +1,16 @@
-import type { GatewayMiddlewareContext, GatewayMiddlewareNext } from '@cloudflare/zt-types'
 import { describe, expect, it } from '@effect/vitest'
 import { Effect, Layer, Ref } from 'effect'
+import { HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
   appInstallationToken,
-  invokeWebHandler,
+  invokeGateway,
+  invokeProxyHandler,
   makeCloudflareBrowserTestHandler,
   makeContext7TestHandler,
   makeGitHubTestHandler,
   makeMonidTestHandler,
+  makeTestGatewayContext,
   runPromise,
 } from '#tests/proxy-harness.ts'
 
@@ -19,29 +21,6 @@ import { createProjektorProxyRuntime } from './workers/projektor-runtime.ts'
 
 const longRepoNameLength = 100
 const zeroCalls = 0
-const httpsPort = 443
-const testSourcePort = 50_000
-
-const makeProjektorGatewayContext = (): GatewayMiddlewareContext => ({
-  accountId: 'test-account',
-  devicePosture: async () => {
-    const result = await Promise.resolve({ checks: { passed: [] } })
-    return result
-  },
-  domainCategories: [],
-  dstIp: '1.1.1.1',
-  dstPort: httpsPort,
-  host: 'projektor-api.totto2727.dev',
-  identity: async () => {
-    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
-    return result
-  },
-  networkProtocol: 'tcp',
-  policyId: '00000000-0000-0000-0000-000000000000',
-  srcIp: '10.0.0.1',
-  srcPort: testSourcePort,
-  uri: 'https://projektor-api.totto2727.dev/v1/issues',
-})
 
 describe('http router security hardening', () => {
   it.effect('blocks semicolon smuggling, encoded static paths, HPP, and boundary bypasses across split workers', () =>
@@ -52,28 +31,28 @@ describe('http router security hardening', () => {
 
         const blockedGitHubRequests = [
           // Duplicate ?service= HTTP Parameter Pollution
-          new Request(
+          HttpClientRequest.get(
             'https://github.com/torvalds/linux.git/info/refs?service=git-upload-pack&service=git-receive-pack',
           ),
           // Encoded static path segment (FindMyWay.strictConfig disables decodeStaticPath)
-          new Request('https://api.github.com/%72epos/totto2727-org/auth-proxy/issues', { method: 'POST' }),
+          HttpClientRequest.post('https://api.github.com/%72epos/totto2727-org/auth-proxy/issues'),
         ]
         const blockedCloudflareRequests = [
           // Semicolon path delimiter smuggling (FindMyWay.strictConfig disables useSemicolonDelimiter)
-          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering;foo/zones', {
-            method: 'GET',
-          }),
+          HttpClientRequest.get(
+            'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering;foo/zones',
+          ),
           // Strict segment boundaries (previously vulnerable to includes)
-          new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/workers/scripts/browser-rendering', {
-            method: 'GET',
-          }),
+          HttpClientRequest.get(
+            'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/workers/scripts/browser-rendering',
+          ),
         ]
 
         const githubStatuses = yield* Effect.forEach(blockedGitHubRequests, (request) =>
-          invokeWebHandler(github.handler, request).pipe(Effect.map((response) => response.status)),
+          invokeProxyHandler(github.handler, request).pipe(Effect.map((response) => response.status)),
         )
         const cloudflareStatuses = yield* Effect.forEach(blockedCloudflareRequests, (request) =>
-          invokeWebHandler(cloudflareBrowser.handler, request).pipe(Effect.map((response) => response.status)),
+          invokeProxyHandler(cloudflareBrowser.handler, request).pipe(Effect.map((response) => response.status)),
         )
 
         expect(githubStatuses).toStrictEqual(blockedGitHubRequests.map(() => httpStatusForbidden))
@@ -88,20 +67,19 @@ describe('http router security hardening', () => {
         const { handler } = yield* makeGitHubTestHandler()
         const longRepo = `${'a'.repeat(longRepoNameLength)}.git`
 
-        const longUploadPack = yield* invokeWebHandler(
+        const longUploadPack = yield* invokeProxyHandler(
           handler,
-          new Request(`https://github.com/totto2727-org/${longRepo}/git-upload-pack`, {
-            body: 'want',
-            method: 'POST',
-          }),
+          HttpClientRequest.post(`https://github.com/totto2727-org/${longRepo}/git-upload-pack`).pipe(
+            HttpClientRequest.bodyText('want'),
+          ),
         )
-        const headGithub = yield* invokeWebHandler(
+        const headGithub = yield* invokeProxyHandler(
           handler,
-          new Request('https://github.com/totto2727-org/auth-proxy', { method: 'HEAD' }),
+          HttpClientRequest.head('https://github.com/totto2727-org/auth-proxy'),
         )
-        const headHealth = yield* invokeWebHandler(
+        const headHealth = yield* invokeProxyHandler(
           handler,
-          new Request('https://auth-proxy-github.internal/_health', { method: 'HEAD' }),
+          HttpClientRequest.head('https://auth-proxy-github.internal/_health'),
         )
 
         expect([longUploadPack.status, headGithub.status, headHealth.status]).toStrictEqual([
@@ -127,19 +105,17 @@ describe('auth proxy policy layer override', () => {
           customPolicyLayer,
         )
 
-        const blockedDefaultOwner = yield* invokeWebHandler(
+        const blockedDefaultOwner = yield* invokeProxyHandler(
           handler,
-          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/issues', {
-            body: '{}',
-            method: 'POST',
-          }),
+          HttpClientRequest.post('https://api.github.com/repos/totto2727-org/auth-proxy/issues').pipe(
+            HttpClientRequest.bodyText('{}', 'application/json'),
+          ),
         )
-        const allowedCustomOwner = yield* invokeWebHandler(
+        const allowedCustomOwner = yield* invokeProxyHandler(
           handler,
-          new Request('https://api.github.com/repos/custom-owner/repo/issues', {
-            body: '{}',
-            method: 'POST',
-          }),
+          HttpClientRequest.post('https://api.github.com/repos/custom-owner/repo/issues').pipe(
+            HttpClientRequest.bodyText('{}', 'application/json'),
+          ),
         )
         const forwarded = yield* Ref.get(captured)
 
@@ -168,15 +144,15 @@ describe('missing or blank credential rejection', () => {
         })
 
         const responses = yield* Effect.all([
-          invokeWebHandler(missingContext7.handler, new Request('https://context7.com/api/v1/search')),
-          invokeWebHandler(blankMonid.handler, new Request('https://api.monid.ai/v1/monitors')),
-          invokeWebHandler(
+          invokeProxyHandler(missingContext7.handler, HttpClientRequest.get('https://context7.com/api/v1/search')),
+          invokeProxyHandler(blankMonid.handler, HttpClientRequest.get('https://api.monid.ai/v1/monitors')),
+          invokeProxyHandler(
             blankBrowser.handler,
-            new Request('https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown', {
-              method: 'POST',
-            }),
+            HttpClientRequest.post(
+              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/markdown',
+            ),
           ),
-          invokeWebHandler(missingGitHubRead.handler, new Request('https://github.com/torvalds/linux')),
+          invokeProxyHandler(missingGitHubRead.handler, HttpClientRequest.get('https://github.com/torvalds/linux')),
         ])
 
         expect(responses.map((response) => response.status)).toStrictEqual(
@@ -205,38 +181,38 @@ describe('per-request env isolation', () => {
         const runtime = createProjektorProxyRuntime()
         yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
         const seenAuths: (string | undefined)[] = []
-        const captureNext: GatewayMiddlewareNext = async (forwarded) => {
-          seenAuths.push(forwarded.headers.get('authorization') ?? undefined)
-          const response = await Promise.resolve(new Response('ok', { status: httpStatusOk }))
-          return response
-        }
+        const captureNext = (forwarded: {
+          headers: Record<string, string | undefined>
+        }): Effect.Effect<HttpServerResponse.HttpServerResponse> =>
+          Effect.sync(() => {
+            seenAuths.push(forwarded.headers['authorization'])
+            return HttpServerResponse.text('ok', { status: httpStatusOk })
+          })
+        const projektorContext = makeTestGatewayContext({
+          host: 'projektor-api.totto2727.dev',
+          uri: 'https://projektor-api.totto2727.dev/v1/issues',
+        })
 
-        const first = yield* runPromise(async () => {
-          const response = await runtime.handleGateway({
-            context: makeProjektorGatewayContext(),
-            env: { PROJEKTOR_API_TOKEN: 'token-alpha' },
-            next: captureNext,
-            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
-          })
-          return response
+        const first = yield* invokeGateway({
+          context: projektorContext,
+          env: { PROJEKTOR_API_TOKEN: 'token-alpha' },
+          next: captureNext,
+          request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+          runtime,
         })
-        const second = yield* runPromise(async () => {
-          const response = await runtime.handleGateway({
-            context: makeProjektorGatewayContext(),
-            env: { PROJEKTOR_API_TOKEN: 'token-beta' },
-            next: captureNext,
-            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
-          })
-          return response
+        const second = yield* invokeGateway({
+          context: projektorContext,
+          env: { PROJEKTOR_API_TOKEN: 'token-beta' },
+          next: captureNext,
+          request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+          runtime,
         })
-        const thirdMissing = yield* runPromise(async () => {
-          const response = await runtime.handleGateway({
-            context: makeProjektorGatewayContext(),
-            env: { PROJEKTOR_API_TOKEN: undefined },
-            next: captureNext,
-            request: new Request('https://projektor-api.totto2727.dev/v1/issues'),
-          })
-          return response
+        const thirdMissing = yield* invokeGateway({
+          context: projektorContext,
+          env: { PROJEKTOR_API_TOKEN: undefined },
+          next: captureNext,
+          request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
+          runtime,
         })
 
         expect([first.status, second.status, thirdMissing.status]).toStrictEqual([

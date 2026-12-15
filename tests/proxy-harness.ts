@@ -1,9 +1,15 @@
-import type { GatewayMiddlewareContext } from '@cloudflare/zt-types'
-import { Array, Context, Effect, Layer, Match, Option, Predicate, Redacted, Ref, Schema, Stream, String } from 'effect'
+import { Array, Context, Effect, Layer, Option, Redacted, Ref, Schema, String } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
-import { HttpClient, HttpClientResponse, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
+import {
+  HttpClient,
+  HttpClientRequest,
+  HttpEffect,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from 'effect/http'
 
 import { CloudflareAccountId, makeCloudflareAccountId } from '#src/cloudflare-account.ts'
 import { makeUpstreamBearerToken, makeUpstreamBearerTokenLayer, UpstreamBearerToken } from '#src/config.ts'
@@ -36,62 +42,36 @@ import { dispatchGitHubProxyRequest, GitHubProxyRouterLive } from '#src/workers/
 import { MonidProxyRouterLive } from '#src/workers/monid-runtime.ts'
 import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 
-// Shared test harness for the 6 split proxy Worker tests. It is imported only by `*.test.ts` files.
-const emptyBufferLength = 0
-const httpsPort = 443
-const testSourcePort = 50_000
+import { makeMockClientResponse, readHttpBodyText, runPromise } from './gateway-boundary.ts'
 
-export const makeTestGatewayContext = (
-  identityFn: GatewayMiddlewareContext['identity'] = async () => {
-    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
-    return result
-  },
-  overrides?: Partial<Pick<GatewayMiddlewareContext, 'accountId' | 'host' | 'policyId' | 'sni' | 'uri'>>,
-): GatewayMiddlewareContext => {
-  const base: GatewayMiddlewareContext = {
-    accountId: overrides?.accountId ?? 'test-account',
-    devicePosture: async () => {
-      const result = await Promise.resolve({ checks: { passed: [] } })
-      return result
-    },
-    domainCategories: [],
-    dstIp: '1.1.1.1',
-    dstPort: httpsPort,
-    host: overrides?.host ?? 'fatedb-api.totto2727.dev',
-    identity: identityFn,
-    networkProtocol: 'tcp',
-    policyId: overrides?.policyId ?? '00000000-0000-0000-0000-000000000000',
-    srcIp: '10.0.0.1',
-    srcPort: testSourcePort,
-    uri: overrides?.uri ?? 'https://fatedb-api.totto2727.dev/api/graphs',
-  }
-  return Predicate.isNotNullish(overrides?.sni) ? { ...base, sni: overrides.sni } : base
-}
+export {
+  invokeGateway,
+  invokeRuntimeFetch,
+  makeMockClientResponse,
+  makeMockFateDbFetcher,
+  makeTestGatewayContext,
+  readHttpBodyText,
+  runPromise,
+} from './gateway-boundary.ts'
+export type {
+  CapturedGatewayNext,
+  GatewayResponseSnapshot,
+  InvokeGatewayOptions,
+  TestGatewayContextOptions,
+} from './gateway-boundary.ts'
 
-export const GatewayAuthAllow: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, {
-  verifyAuthenticated: () => Effect.void,
-})
-
-export const githubTestEnv: GitHubConfigEnv = {
-  GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token',
-}
-
+export const githubTestEnv: GitHubConfigEnv = { GH_PUBLIC_READONLY_TOKEN: 'ghp_public_readonly_token' }
 export const cloudflareBrowserTestEnv: CloudflareBrowserConfigEnv = {
   CLOUDFLARE_ACCOUNT_ID: 'acct-1',
   CLOUDFLARE_BROWSER_RUN_TOKEN: 'cf-browser-token',
 }
+export const context7TestEnv: Context7ConfigEnv = { CONTEXT7_API_KEY: 'ctx7-token' }
+export const monidTestEnv: MonidConfigEnv = { MONID_API_KEY: 'monid-token' }
+export const projektorTestEnv: ProjektorConfigEnv = { PROJEKTOR_API_TOKEN: 'projektor-token' }
 
-export const context7TestEnv: Context7ConfigEnv = {
-  CONTEXT7_API_KEY: 'ctx7-token',
-}
-
-export const monidTestEnv: MonidConfigEnv = {
-  MONID_API_KEY: 'monid-token',
-}
-
-export const projektorTestEnv: ProjektorConfigEnv = {
-  PROJEKTOR_API_TOKEN: 'projektor-token',
-}
+export const GatewayAuthAllow: Layer.Layer<GatewayAuth> = Layer.succeed(GatewayAuth, {
+  verifyAuthenticated: () => Effect.void,
+})
 
 export interface CapturedForward {
   url: string
@@ -100,28 +80,43 @@ export interface CapturedForward {
   bodyText: string
 }
 
-export type WebRequestHandler = (request: Request) => Promise<Response>
+export type ProxyTestHandler = (
+  request: HttpClientRequest.HttpClientRequest,
+) => Effect.Effect<HttpServerResponse.HttpServerResponse>
 
-export const runPromise = <A>(thunk: () => Promise<A>): Effect.Effect<A> =>
-  Effect.promise(async () => {
-    const result = await thunk()
-    return result
+export const postJsonRequest = (url: string, payload: unknown): HttpClientRequest.HttpClientRequest =>
+  HttpClientRequest.post(url).pipe(HttpClientRequest.bodyText(JSON.stringify(payload), 'application/json'))
+
+export const invokeProxyHandler = (
+  handler: ProxyTestHandler,
+  request: HttpClientRequest.HttpClientRequest,
+): Effect.Effect<HttpServerResponse.HttpServerResponse> => handler(request)
+
+const makeEffectProxyHandler = <R>(
+  app: Effect.Effect<
+    HttpServerResponse.HttpServerResponse,
+    never,
+    Scope.Scope | HttpServerRequest.HttpServerRequest | R
+  >,
+  layer: Layer.Layer<R>,
+): Effect.Effect<ProxyTestHandler, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(layer)
+    return (clientRequest) => {
+      const serverRequest = HttpServerRequest.fromClientRequest(clientRequest)
+      return Effect.scoped(
+        app.pipe(
+          // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides built router layer per request.
+          Effect.provide(services),
+          // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides Effect HttpServerRequest per request.
+          Effect.provideService(HttpServerRequest.HttpServerRequest, serverRequest),
+        ),
+      )
+    }
   })
 
-export const invokeWebHandler = (handler: WebRequestHandler, request: Request): Effect.Effect<Response> =>
-  runPromise(async () => {
-    const response = await handler(request)
-    return response
-  })
-
-const GraphQLVariablesIdStruct = Schema.Struct({
-  id: Schema.optional(Schema.String),
-})
-
-const GraphQLNodeVariablesSchema = Schema.Struct({
-  variables: Schema.optional(GraphQLVariablesIdStruct),
-})
-
+const GraphQLVariablesIdStruct = Schema.Struct({ id: Schema.optional(Schema.String) })
+const GraphQLNodeVariablesSchema = Schema.Struct({ variables: Schema.optional(GraphQLVariablesIdStruct) })
 const decodeGraphQLNodeVariables = Schema.decodeUnknownOption(Schema.fromJsonString(GraphQLNodeVariablesSchema))
 
 const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string, unknown> => {
@@ -134,24 +129,19 @@ const resolveMockNodeOwnerPayload = (nodeId: string | undefined): Record<string,
   return { data: { node: undefined } }
 }
 
-const mockGraphQLHttpClient = HttpClient.make((request) => {
-  const bodyText = Match.value(request.body).pipe(
-    Match.tag('Uint8Array', ({ body }) => new TextDecoder().decode(body)),
-    Match.tag('Raw', ({ body }) => (Predicate.isString(body) ? body : '')),
-    Match.orElse(() => ''),
-  )
-  const parsed = decodeGraphQLNodeVariables(bodyText)
-  const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
-  const payload = resolveMockNodeOwnerPayload(nodeId)
-  return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(payload, { status: httpStatusOk })))
-})
+const mockGraphQLHttpClient = HttpClient.make((request) =>
+  readHttpBodyText(request.body).pipe(
+    Effect.map((bodyText) => {
+      const parsed = decodeGraphQLNodeVariables(bodyText)
+      const nodeId = Option.isSome(parsed) ? parsed.value.variables?.id : undefined
+      const payload = resolveMockNodeOwnerPayload(nodeId)
+      return makeMockClientResponse(request, HttpServerResponse.jsonUnsafe(payload, { status: httpStatusOk }))
+    }),
+  ),
+)
 
 export const appInstallationToken = 'ghs_app_installation_token'
 
-/*
- * Test double for the App installations: it issues `appInstallationToken` only for allowed owners listed in
- * `installedOwners`, like `GitHubAppTokenProviderLive` after it resolves `GET /app/installations`.
- */
 export const makeInstalledOwnersAppTokenLayer = (
   installedOwners: string[],
 ): Layer.Layer<GitHubAppTokenProvider, never, AuthProxyPolicy> =>
@@ -178,16 +168,23 @@ export const makeInstalledOwnersAppTokenLayer = (
 
 const makeCapturingTransportLayer = (captured: Ref.Ref<CapturedForward[]>): Layer.Layer<UpstreamTransport> =>
   Layer.succeed(UpstreamTransport, {
-    forward: ({ bodyOverride, headers, request, targetUrl }) =>
+    forward: ({ headers, request, targetUrl }) =>
       Effect.gen(function* () {
-        const bodyBytes =
-          bodyOverride ??
-          new Uint8Array(
-            yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength))),
-          )
+        const bodyText = yield* request.text.pipe(Effect.orElseSucceed(() => ''))
         const entry: CapturedForward = {
           authorization: headers['authorization'],
-          bodyText: new TextDecoder().decode(bodyBytes),
+          bodyText,
+          method: request.method,
+          url: targetUrl.toString(),
+        }
+        yield* Ref.update(captured, (items) => [...items, entry])
+        return HttpServerResponse.text('upstream-ok', { status: httpStatusOk })
+      }),
+    forwardText: ({ bodyText, headers, request, targetUrl }) =>
+      Effect.gen(function* () {
+        const entry: CapturedForward = {
+          authorization: headers['authorization'],
+          bodyText,
           method: request.method,
           url: targetUrl.toString(),
         }
@@ -199,7 +196,7 @@ const makeCapturingTransportLayer = (captured: Ref.Ref<CapturedForward[]>): Laye
 const makeSingleTokenTestHandler = (
   routerLayer: Layer.Layer<SingleTokenProxyRouter>,
   bearerTokenLayer: Layer.Layer<UpstreamBearerToken>,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: ProxyTestHandler }, never, Scope.Scope> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const testLayer = routerLayer.pipe(
@@ -212,8 +209,7 @@ const makeSingleTokenTestHandler = (
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides typed UpstreamBearerToken.
       Layer.provideMerge(bearerTokenLayer),
     )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchSingleTokenProxyRequest, testLayer)
-    yield* Effect.addFinalizer(() => runPromise(dispose))
+    const handler = yield* makeEffectProxyHandler(dispatchSingleTokenProxyRequest, testLayer)
     return { captured, handler }
   })
 
@@ -223,7 +219,7 @@ export const makeGitHubTestHandler = (
   ),
   policyLayer: Layer.Layer<AuthProxyPolicy> = AuthProxyPolicyLive,
   env: GitHubConfigEnv = githubTestEnv,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: ProxyTestHandler }, never, Scope.Scope> =>
   Effect.gen(function* () {
     const captured = yield* Ref.make<CapturedForward[]>([])
     const testLayer = GitHubProxyRouterLive.pipe(
@@ -246,25 +242,14 @@ export const makeGitHubTestHandler = (
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides typed GitHubCredentials.
       Layer.provideMerge(makeGitHubCredentialsLayer(env)),
     )
-    const { dispose, handler } = HttpEffect.toWebHandlerLayer(dispatchGitHubProxyRequest, testLayer)
-    yield* Effect.addFinalizer(() => runPromise(dispose))
+    const handler = yield* makeEffectProxyHandler(dispatchGitHubProxyRequest, testLayer)
     return { captured, handler }
   })
 
 const makeCapturingHttpClient = (captured: Ref.Ref<CapturedForward[]>): HttpClient.HttpClient =>
   HttpClient.make((request) =>
     Effect.gen(function* () {
-      const bodyText = yield* Match.value(request.body).pipe(
-        Match.tag('Uint8Array', ({ body }) => Effect.succeed(new TextDecoder().decode(body))),
-        Match.tag('Raw', ({ body }) => Effect.succeed(Predicate.isString(body) ? body : '')),
-        Match.tag('Stream', ({ stream }) =>
-          Stream.runCollect(stream).pipe(
-            Effect.map((chunks) => Array.map(chunks, (chunk) => new TextDecoder().decode(chunk)).join('')),
-            Effect.orElseSucceed(() => ''),
-          ),
-        ),
-        Match.orElse(() => Effect.succeed('')),
-      )
+      const bodyText = yield* readHttpBodyText(request.body)
       const entry: CapturedForward = {
         authorization: request.headers['authorization'],
         bodyText,
@@ -272,7 +257,10 @@ const makeCapturingHttpClient = (captured: Ref.Ref<CapturedForward[]>): HttpClie
         url: request.url,
       }
       yield* Ref.update(captured, (items) => [...items, entry])
-      return HttpClientResponse.fromWeb(request, new Response('cloudflare-upstream-ok', { status: httpStatusOk }))
+      return makeMockClientResponse(
+        request,
+        HttpServerResponse.text('cloudflare-upstream-ok', { status: httpStatusOk }),
+      )
     }),
   )
 
@@ -282,7 +270,8 @@ export const makeCloudflareBrowserTestHandler = (
 ): Effect.Effect<
   {
     captured: Ref.Ref<CapturedForward[]>
-    handler: WebRequestHandler
+    handler: ProxyTestHandler
+    invokeWithMethod: (method: string, url: string) => Effect.Effect<HttpServerResponse.HttpServerResponse>
     runtime: AuthProxyRuntime<CloudflareBrowserConfigEnv>
   },
   never,
@@ -299,6 +288,35 @@ export const makeCloudflareBrowserTestHandler = (
       // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides strict HttpRouter.RouterConfig.
       Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
     )
+    const accountIdLayer = Layer.succeed(
+      CloudflareAccountId,
+      makeCloudflareAccountId(env.CLOUDFLARE_ACCOUNT_ID, 'CLOUDFLARE_ACCOUNT_ID'),
+    )
+    const envLayer = Layer.succeed(
+      UpstreamBearerToken,
+      makeUpstreamBearerToken(env.CLOUDFLARE_BROWSER_RUN_TOKEN, 'CLOUDFLARE_BROWSER_RUN_TOKEN'),
+    ).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides CloudflareAccountId.
+      Layer.provideMerge(accountIdLayer),
+    )
+    const handlerLayer = testLayer.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Test harness combines env services for Effect handler.
+      Layer.provideMerge(envLayer),
+    )
+    const handler = yield* makeEffectProxyHandler(dispatchCloudflareBrowserProxyRequest, handlerLayer)
+    const services = yield* Layer.build(handlerLayer)
+    const invokeWithMethod = (method: string, url: string): Effect.Effect<HttpServerResponse.HttpServerResponse> => {
+      const baseServerRequest = HttpServerRequest.fromClientRequest(HttpClientRequest.get(url))
+      const serverRequest = Object.defineProperty(baseServerRequest, 'method', { value: method })
+      return Effect.scoped(
+        dispatchCloudflareBrowserProxyRequest.pipe(
+          // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides built layer for custom-method test.
+          Effect.provide(services),
+          // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides custom-method HttpServerRequest.
+          Effect.provideService(HttpServerRequest.HttpServerRequest, serverRequest),
+        ),
+      )
+    }
     const webHandler = HttpEffect.toWebHandlerLayer(dispatchCloudflareBrowserProxyRequest, testLayer)
     const runtime = createGatewayRuntime(webHandler, (requestEnv: CloudflareBrowserConfigEnv) =>
       Context.make(
@@ -312,14 +330,7 @@ export const makeCloudflareBrowserTestHandler = (
       ),
     )
     yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
-    return {
-      captured,
-      handler: async (request) => {
-        const response = await runtime.handleFetch(request, env)
-        return response
-      },
-      runtime,
-    }
+    return { captured, handler, invokeWithMethod, runtime }
   })
 
 export const makeCloudflareBrowserGatewayTestRuntime = (
@@ -335,7 +346,7 @@ export const makeCloudflareBrowserGatewayTestRuntime = (
 
 export const makeContext7TestHandler = (
   env: Context7ConfigEnv = context7TestEnv,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: ProxyTestHandler }, never, Scope.Scope> =>
   makeSingleTokenTestHandler(
     Context7ProxyRouterLive,
     makeUpstreamBearerTokenLayer(env.CONTEXT7_API_KEY, 'CONTEXT7_API_KEY'),
@@ -343,12 +354,12 @@ export const makeContext7TestHandler = (
 
 export const makeMonidTestHandler = (
   env: MonidConfigEnv = monidTestEnv,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: ProxyTestHandler }, never, Scope.Scope> =>
   makeSingleTokenTestHandler(MonidProxyRouterLive, makeUpstreamBearerTokenLayer(env.MONID_API_KEY, 'MONID_API_KEY'))
 
 export const makeProjektorTestHandler = (
   env: ProjektorConfigEnv = projektorTestEnv,
-): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: WebRequestHandler }, never, Scope.Scope> =>
+): Effect.Effect<{ captured: Ref.Ref<CapturedForward[]>; handler: ProxyTestHandler }, never, Scope.Scope> =>
   makeSingleTokenTestHandler(
     ProjektorProxyRouterLive,
     makeUpstreamBearerTokenLayer(env.PROJEKTOR_API_TOKEN, 'PROJEKTOR_API_TOKEN'),
