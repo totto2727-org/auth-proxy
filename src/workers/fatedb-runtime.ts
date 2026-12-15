@@ -1,8 +1,8 @@
-import { Context, Effect, Layer, Option } from 'effect'
+import { Context, Effect, Layer } from 'effect'
 import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 import type { HttpClient } from 'effect/http'
 
-import { FateDbBinding, fatedbRoutes, makeFateDbFetch, requireFateDbBindingMiddleware } from '#src/fatedb-proxy.ts'
+import { fatedbRoutes, makeFateDbFetch } from '#src/fatedb-proxy.ts'
 import type { FateDbFetcher } from '#src/fatedb-proxy.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
@@ -11,7 +11,7 @@ import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '
 import type { HostProxyRouterShape } from '#src/router.ts'
 
 export interface FateDbProxyRuntimeEnv {
-  FATEDB?: FateDbFetcher | undefined
+  FATEDB: FateDbFetcher
 }
 
 export class FateDbProxyRouter extends Context.Service<
@@ -22,9 +22,7 @@ export class FateDbProxyRouter extends Context.Service<
 export const FateDbProxyRouterLive: Layer.Layer<FateDbProxyRouter> = Layer.effect(
   FateDbProxyRouter,
   Effect.gen(function* () {
-    const fatedbHandler = (yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))).pipe(
-      requireFateDbBindingMiddleware,
-    )
+    const fatedbHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(fatedbRoutes))
 
     return yield* makeHostProxyRouter<HttpClient.HttpClient>({
       'fatedb-api.totto2727.dev': fatedbHandler,
@@ -45,10 +43,6 @@ export const createFateDbProxyRuntime = (): AuthProxyRuntime<FateDbProxyRuntimeE
   )
 
   return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchFateDbProxyRequest, staticAppLayer), (env) =>
-    Option.match(Option.fromNullishOr(env.FATEDB), {
-      onNone: () => Context.empty(),
-      onSome: (fatedb) =>
-        Context.make(FateDbBinding, fatedb).pipe(Context.add(FetchHttpClient.Fetch, makeFateDbFetch(fatedb))),
-    }),
+    Context.make(FetchHttpClient.Fetch, makeFateDbFetch(env.FATEDB)),
   )
 }
