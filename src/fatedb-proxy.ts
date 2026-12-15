@@ -1,5 +1,6 @@
 import { Context, Effect, Layer, Option } from 'effect'
-import { FetchHttpClient, HttpRouter, HttpServerRequest } from 'effect/http'
+import { HttpRouter, HttpServerRequest } from 'effect/http'
+import type { FetchHttpClient } from 'effect/http'
 
 import type { FateDbProxyEnv } from '#alchemy'
 
@@ -16,8 +17,8 @@ export class FateDbBinding extends Context.Service<FateDbBinding, Option.Option<
 export const makeFateDbBindingLayer = (fatedb: FateDbFetcher | undefined): Layer.Layer<FateDbBinding> =>
   Layer.succeed(FateDbBinding, Option.fromNullishOr(fatedb))
 
-const makeFateDbFetch =
-  (fatedb: FateDbFetcher): typeof globalThis.fetch =>
+export const makeFateDbFetch =
+  (fatedb: FateDbFetcher): Context.Service.Shape<typeof FetchHttpClient.Fetch> =>
   async (input, init) => {
     const response = await fatedb.fetch(input, init)
     return response
@@ -42,12 +43,7 @@ export const fatedbRoutes = [
         headers,
         request,
         targetUrl: targetUrl.value,
-      }).pipe(
-        // oxlint-disable-next-line rules/no-effect-provide -- Provides per-request FATEDB Service Binding HttpClient boundary.
-        Effect.provide(FetchHttpClient.layer),
-        // oxlint-disable-next-line rules/no-effect-provide -- Scopes FetchHttpClient.Fetch to the per-request Cloudflare FATEDB Service Binding.
-        Effect.provideService(FetchHttpClient.Fetch, makeFateDbFetch(fatedb.value)),
-      )
+      })
     }),
   ),
 ]
