@@ -150,22 +150,10 @@ const shouldStripHeader = (
   return Array.some(policy.prefixes, (prefix) => String.startsWith(prefix)(normalized))
 }
 
-export const sanitizeEffectHeaders = (headers: Headers.Headers, policy: HeaderSanitizePolicy): Headers.Headers => {
+export const sanitizeHeaders = (headers: Headers.Headers, policy: HeaderSanitizePolicy): Headers.Headers => {
   const connectionValue = policy.stripConnectionNominated ? headers['connection'] : undefined
   const nominated = extractConnectionNominatedNames(Predicate.isString(connectionValue) ? connectionValue : undefined)
   return Array.reduce(Object.keys(headers), headers, (acc, key) =>
     shouldStripHeader(key, policy, nominated) ? Headers.remove(acc, key) : acc,
   )
-}
-
-export const sanitizeWebHeaders = (headers: globalThis.Headers, policy: HeaderSanitizePolicy): globalThis.Headers => {
-  const connectionValue = policy.stripConnectionNominated ? (headers.get('connection') ?? undefined) : undefined
-  const nominated = extractConnectionNominatedNames(connectionValue)
-  const sanitized = new globalThis.Headers()
-  headers.forEach((value, key) => {
-    if (!shouldStripHeader(key, policy, nominated)) {
-      sanitized.append(key, value)
-    }
-  })
-  return sanitized
 }

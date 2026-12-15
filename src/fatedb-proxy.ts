@@ -1,9 +1,10 @@
 import { Context, Effect, Layer, Option, Predicate, Result } from 'effect'
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
+import type { Headers } from 'effect/http'
 
 import type { FateDbProxyEnv } from '#alchemy'
 
-import { internalServiceBindingHeaderPolicy, sanitizeWebHeaders } from './headers.ts'
+import { internalServiceBindingHeaderPolicy, sanitizeHeaders } from './headers.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import { makeUpstreamError } from './upstream.ts'
 
@@ -18,8 +19,8 @@ export const makeFateDbBindingLayer = (fatedb: FateDbFetcher | undefined): Layer
 
 const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
 
-const buildSanitizedFateDbRequest = (source: Request): Request => {
-  const headers = sanitizeWebHeaders(source.headers, internalServiceBindingHeaderPolicy)
+const buildSanitizedFateDbRequest = (source: Request, rawHeaders: Headers.Headers): Request => {
+  const headers = sanitizeHeaders(rawHeaders, internalServiceBindingHeaderPolicy)
   const body = methodHasBody(source.method) ? (source.body ?? undefined) : undefined
   const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
     ? { body, duplex: 'half', headers, method: source.method }
@@ -41,7 +42,7 @@ export const fatedbRoutes = [
       if (Result.isFailure(webRequest)) {
         return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Invalid FateDB request' }))
       }
-      const sanitizedRequest = buildSanitizedFateDbRequest(webRequest.success)
+      const sanitizedRequest = buildSanitizedFateDbRequest(webRequest.success, request.headers)
       const response = yield* Effect.tryPromise({
         catch: (cause) =>
           makeUpstreamError.UpstreamFailure({ cause, message: 'FateDB service binding request failed' }),

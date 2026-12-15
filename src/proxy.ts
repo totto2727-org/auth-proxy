@@ -1,9 +1,9 @@
-import { Array, Data, Effect, Match, Option, String } from 'effect'
+import { Array, Data, Effect, Match, Option } from 'effect'
 import type { Schema } from 'effect'
 import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpMethod, HttpServerError } from 'effect/http'
 
-import { gatewayNextProxyHeaderPolicy, sanitizeEffectHeaders } from './headers.ts'
+import { gatewayNextProxyHeaderPolicy, sanitizeHeaders } from './headers.ts'
 import {
   httpStatusBadGateway,
   httpStatusBadRequest,
@@ -33,22 +33,6 @@ export type DomainProxyError = Data.TaggedEnum<{
 export const makeDomainProxyError = Data.taggedEnum<DomainProxyError>()
 
 export type ProxyRouteError = DomainProxyError | UpstreamError | Schema.SchemaError | HttpServerError.HttpServerError
-
-const forbiddenEncodedPathTokens: string[] = ['%2e', '%2f', '%5c', '..']
-
-export const hasForbiddenEncodedPathToken = (pathname: string): boolean => {
-  const lowered = String.toLowerCase(pathname)
-  return Array.some(forbiddenEncodedPathTokens, (token) => String.includes(token)(lowered))
-}
-
-export const assertSafeEncodedPath = (pathname: string): Effect.Effect<void, DomainProxyError> =>
-  hasForbiddenEncodedPathToken(pathname)
-    ? Effect.fail(
-        makeDomainProxyError.ProxyForbidden({
-          reason: 'Path traversal or encoded delimiter sequences are not allowed',
-        }),
-      )
-    : Effect.void
 
 export const errorResponse = (status: number, message: string): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(message, {
@@ -92,7 +76,7 @@ export const forwardWithInjectedHeader = ({
     if (Option.isNone(targetUrl)) {
       return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
     }
-    const sanitized = sanitizeEffectHeaders(request.headers, gatewayNextProxyHeaderPolicy)
+    const sanitized = sanitizeHeaders(request.headers, gatewayNextProxyHeaderPolicy)
     const headersToStrip = stripHeaders ?? [headerName]
     const cleaned = Array.reduce(headersToStrip, sanitized, (acc, key) => Headers.remove(acc, key))
     const headers = Headers.set(cleaned, headerName, headerValue)

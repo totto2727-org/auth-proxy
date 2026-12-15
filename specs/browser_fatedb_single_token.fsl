@@ -2,12 +2,12 @@
 // and the three single-token Workers (context7, monid, projektor).
 // Mirrors the post-fix implementation 1-to-1:
 // - src/headers.ts (shared boundary header sanitization policies: RFC 9110 hop-by-hop + Connection nominated,
-//   Cloudflare Access, Cloudflare Gateway/Edge, client auth, origin forwarding)
-// - src/workers/cloudflare-browser-runtime.ts (CLOUDFLARE_ACCOUNT_ID match, assertSafeEncodedPath, crossOriginDirectFetchHeaderPolicy)
+//   Cloudflare Access, Cloudflare Gateway/Edge (cf-* + true-client-ip), client auth, origin forwarding)
+// - src/workers/cloudflare-browser-runtime.ts (WHATWG URL normalized route + CLOUDFLARE_ACCOUNT_ID exact match + crossOriginDirectFetchHeaderPolicy)
 // - src/fatedb-proxy.ts (internalServiceBindingHeaderPolicy before env.FATEDB.fetch)
 // - src/upstream.ts (strict 7-method allowlist returning 405 on unknown methods)
 
-@requirement("REQ-SVC-000", "Hardened Cloudflare Browser, FateDB, and single-token Worker routing, header sanitization, and path containment")
+@requirement("REQ-SVC-000", "Hardened Cloudflare Browser, FateDB, and single-token Worker routing, header sanitization, and account containment")
 spec BrowserFateDbSingleToken {
   enum Phase { Idle, Handled }
   enum Worker { WBrowser, WFateDb, WContext7, WMonid, WProjektor }
@@ -15,7 +15,6 @@ spec BrowserFateDbSingleToken {
   enum BrowserPath {
     ValidBrowserOwnedAccount,
     ValidBrowserOtherAccount,
-    EncodedTraversalInBrowser,
     NonBrowserApiPath
   }
   enum MethodKind { StandardMethod, UnknownMethod }
@@ -58,7 +57,8 @@ spec BrowserFateDbSingleToken {
     outcome = Pending
   }
 
-  @requirement("REQ-SVC-001", "auth-proxy-cloudflare-browser enforces GatewayAuth, accountId match, safe path, 7-method allowlist, and cross-origin header sanitization")
+  // WHATWG URL normalizes /../ and /%2e%2e/ before FindMyWay matches /client/v4/accounts/:accountId/browser-rendering/*.
+  @requirement("REQ-SVC-001", "auth-proxy-cloudflare-browser enforces GatewayAuth, CLOUDFLARE_ACCOUNT_ID match, normalized browser-rendering route, 7-method allowlist, and cross-origin header sanitization")
   action handle_cloudflare_browser(
     req_host: Host,
     bpath: BrowserPath,
@@ -204,7 +204,7 @@ spec BrowserFateDbSingleToken {
     )
   }
 
-  @requirement("REQ-SVC-SEC-003", "Cloudflare Browser proxy stays strictly within owned account browser-rendering path without traversal")
+  @requirement("REQ-SVC-SEC-003", "Cloudflare Browser proxy stays strictly within owned account browser-rendering path")
   invariant BrowserPathAndAccountContained {
     (phase == Handled and worker == WBrowser and outcome == ForwardedUpstream) => (
       browser_path == ValidBrowserOwnedAccount and gw_authed and secret_state == SecretPresent

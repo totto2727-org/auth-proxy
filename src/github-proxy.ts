@@ -9,13 +9,7 @@ import { GitHubCredentials } from './github-credentials.ts'
 import { isAllowedGitHubOwner } from './github-owner.ts'
 import { classifyGraphQLPayload, extractGraphQLTargetHints } from './graphql.ts'
 import { AuthProxyPolicy } from './policy.ts'
-import {
-  assertSafeEncodedPath,
-  forwardWithInjectedHeader,
-  makeDomainProxyError,
-  resolveTargetUrl,
-  routesForMethods,
-} from './proxy.ts'
+import { forwardWithInjectedHeader, makeDomainProxyError, routesForMethods } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 import type { UpstreamError, UpstreamTransport } from './upstream.ts'
 
@@ -67,18 +61,6 @@ const basicAuthHeader = (token: Redacted.Redacted): string =>
   `Basic ${Base64.encode(`x-access-token:${Redacted.value(token)}`)}`
 
 const bearerAuthHeader = (token: Redacted.Redacted): string => `Bearer ${Redacted.value(token)}`
-
-const assertSafeRequestPath: Effect.Effect<void, DomainProxyError, HttpServerRequest.HttpServerRequest> = Effect.gen(
-  function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest
-    const targetUrl = resolveTargetUrl(request)
-    if (Option.isNone(targetUrl)) {
-      yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
-      return
-    }
-    yield* assertSafeEncodedPath(targetUrl.value.pathname)
-  },
-)
 
 const ensureAllowedOwner = (owner: string, reason: string): Effect.Effect<void, DomainProxyError, AuthProxyPolicy> =>
   Effect.gen(function* () {
@@ -189,7 +171,6 @@ const selectReadTokenForOwner = (
   })
 
 const forwardGitRead = Effect.gen(function* () {
-  yield* assertSafeRequestPath
   const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
@@ -209,7 +190,6 @@ const forwardGitReadForOwner = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
-    yield* assertSafeRequestPath
     const readToken = yield* selectReadTokenForOwner(owner)
     return yield* forwardWithInjectedHeader({
       headerName: 'authorization',
@@ -230,7 +210,6 @@ const forwardGitReceivePack = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
-    yield* assertSafeRequestPath
     yield* ensureAllowedOwner(owner, `git-receive-pack to external owner ${owner} is blocked`)
     const appTokenProvider = yield* GitHubAppTokenProvider
     const appToken = yield* appTokenProvider.getInstallationTokenForOwner(owner)
@@ -241,7 +220,6 @@ const forwardGitReceivePack = (
   })
 
 const forwardRestRead = Effect.gen(function* () {
-  yield* assertSafeRequestPath
   const readToken = yield* publicReadonlyToken
   return yield* forwardWithInjectedHeader({
     headerName: 'authorization',
@@ -250,7 +228,6 @@ const forwardRestRead = Effect.gen(function* () {
 })
 
 const forwardRestReadForOwnerPath = Effect.gen(function* () {
-  yield* assertSafeRequestPath
   const { owner } = yield* decodeOwnerPathParams
   const readToken = yield* selectReadTokenForOwner(owner)
   return yield* forwardWithInjectedHeader({
@@ -296,7 +273,6 @@ const forwardRestWriteForOwner = (
   | UpstreamTransport
 > =>
   Effect.gen(function* () {
-    yield* assertSafeRequestPath
     const request = yield* HttpServerRequest.HttpServerRequest
     yield* ensureAllowedOwner(owner, `Write request to external GitHub path ${request.url} is blocked`)
     const appTokenProvider = yield* GitHubAppTokenProvider
@@ -308,7 +284,6 @@ const forwardRestWriteForOwner = (
   })
 
 const authorizeGraphQL = Effect.gen(function* () {
-  yield* assertSafeRequestPath
   const request = yield* HttpServerRequest.HttpServerRequest
   const rawBuffer = yield* request.arrayBuffer.pipe(Effect.orElseSucceed(() => new ArrayBuffer(emptyBufferLength)))
   const bodyBytes = new Uint8Array(rawBuffer)

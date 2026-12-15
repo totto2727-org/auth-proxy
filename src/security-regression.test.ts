@@ -234,8 +234,8 @@ describe('graphQL AST classification and target binding', () => {
   )
 })
 
-describe('path traversal, accountId, and HTTP method validation', () => {
-  it.effect('blocks encoded traversal, mismatched/missing accountId, and unknown HTTP methods', () =>
+describe('path normalization, accountId, and HTTP method validation', () => {
+  it.effect('blocks normalized dot-dot traversal, mismatched/missing accountId, and unknown HTTP methods', () =>
     Effect.scoped(
       Effect.gen(function* () {
         const browser = yield* makeCloudflareBrowserTestHandler(undefined, cloudflareBrowserTestEnv)
@@ -249,7 +249,13 @@ describe('path traversal, accountId, and HTTP method validation', () => {
           invokeWebHandler(
             browser.handler,
             new Request(
-              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/..%2f..%2fuser%2ftokens%2fverify',
+              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/../../../../user/tokens/verify',
+            ),
+          ),
+          invokeWebHandler(
+            browser.handler,
+            new Request(
+              'https://browser-api.totto2727.dev/client/v4/accounts/acct-1/browser-rendering/%2e%2e/%2e%2e/%2e%2e/%2e%2e/user/tokens/verify',
             ),
           ),
           invokeWebHandler(
@@ -273,22 +279,54 @@ describe('path traversal, accountId, and HTTP method validation', () => {
           ),
           invokeWebHandler(
             github.handler,
-            new Request(
-              'https://api.github.com/repos/totto2727-org/auth-proxy/..%2f..%2fexternal-org%2fvictim%2fissues',
-              { body: '{}', method: 'POST' },
-            ),
+            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/../../other-org/victim/issues', {
+              body: '{}',
+              method: 'POST',
+            }),
+          ),
+          invokeWebHandler(
+            github.handler,
+            new Request('https://api.github.com/repos/totto2727-org/auth-proxy/%2e%2e/%2e%2e/other-org/victim/issues', {
+              body: '{}',
+              method: 'POST',
+            }),
           ),
         ])
 
         expect(responses.map((res) => res.status)).toStrictEqual([
           httpStatusForbidden,
           httpStatusForbidden,
+          httpStatusForbidden,
           httpStatusInternalServerError,
           httpStatusMethodNotAllowed,
+          httpStatusForbidden,
           httpStatusForbidden,
         ])
         expect(yield* Ref.get(browser.captured)).toStrictEqual([])
         expect(yield* Ref.get(github.captured)).toStrictEqual([])
+      }),
+    ),
+  )
+
+  it.effect('preserves legitimate GitHub compare ranges and encoded branch slashes', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const github = yield* makeGitHubTestHandler()
+        const requests = [
+          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/compare/v1.0..v2.0'),
+          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/compare/main...feat'),
+          new Request('https://api.github.com/repos/totto2727-org/auth-proxy/branches/feat%2Ffoo'),
+        ]
+
+        const statuses = yield* Effect.forEach(requests, (request) =>
+          invokeWebHandler(github.handler, request).pipe(Effect.map((res) => res.status)),
+        )
+        const forwarded = yield* Ref.get(github.captured)
+
+        expect(statuses).toStrictEqual(requests.map(() => httpStatusOk))
+        expect(forwarded.map((entry) => entry.authorization)).toStrictEqual(
+          requests.map(() => `Bearer ${appInstallationToken}`),
+        )
       }),
     ),
   )

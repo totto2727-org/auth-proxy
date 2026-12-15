@@ -1,8 +1,8 @@
 // Formal specification of hardened auth-proxy-github authorization, GraphQL AST parsing,
-// Git Smart HTTP routing, encoded path traversal rejection, and GitHub App token caching.
+// Git Smart HTTP routing, WHATWG URL normalized owner checks, and GitHub App token caching.
 // Mirrors the post-fix implementation 1-to-1:
 // - src/graphql.ts (official graphql/language AST parser, AST-bound target extraction ignoring decoy variables)
-// - src/github-proxy.ts (assertSafeEncodedPath, single-owner mutation policy, multi-owner read fallback)
+// - src/github-proxy.ts (WHATWG URL normalized :owner authorization, single-owner mutation policy, multi-owner read fallback)
 // - src/github-app.ts (GitHubAppTokenProviderLive: appId:owner cache, refreshOnMiss vs trustFreshCache)
 
 @requirement("REQ-GH-000", "Hardened auth-proxy-github routing, GraphQL AST authorization, write isolation, and token cache invariants")
@@ -23,7 +23,6 @@ spec GitHubProxyAuthz {
     GraphQLMalformed
   }
   enum OwnerClass { AllowedInstalled, AllowedUninstalled, External, MixedOwners, UnknownOwner }
-  enum PathForm { CleanPath, EncodedTraversal }
   enum AppId { AppA, AppB }
   enum AppHealth { AppHealthy, AppAuthError }
   enum TokenUsed { NoToken, PublicReadonly, AppTokenAppA, AppTokenAppB }
@@ -34,7 +33,6 @@ spec GitHubProxyAuthz {
     host: Host,
     op: OpKind,
     actual_target: OwnerClass,
-    path_form: PathForm,
     app_id: AppId,
     app_health: AppHealth,
     token_used: TokenUsed,
@@ -46,18 +44,16 @@ spec GitHubProxyAuthz {
     host = ApiGitHub
     op = RestReadGeneric
     actual_target = External
-    path_form = CleanPath
     app_id = AppA
     app_health = AppHealthy
     token_used = NoToken
     decision = Pending
   }
 
-  @requirement("REQ-GH-001", "github.com Git Smart HTTP routes reject encoded traversal and HPP duplicate service and isolate write tokens")
+  @requirement("REQ-GH-001", "github.com Git Smart HTTP routes reject HPP duplicate service and isolate write tokens")
   action handle_git_request(
     req_op: OpKind,
     owner: OwnerClass,
-    p_form: PathForm,
     aid: AppId,
     health: AppHealth
   ) {
@@ -69,11 +65,10 @@ spec GitHubProxyAuthz {
     host = GitHubCom
     op = req_op
     actual_target = owner
-    path_form = p_form
     app_id = aid
     app_health = health
 
-    if p_form == EncodedTraversal or req_op == GitInfoRefsDupService {
+    if req_op == GitInfoRefsDupService {
       decision = Denied403
       token_used = NoToken
     } else {
@@ -126,12 +121,13 @@ spec GitHubProxyAuthz {
     ensures phase == Evaluated
   }
 
-  @requirement("REQ-GH-002", "GitHub REST routes reject encoded traversal segments before owner authorization")
+  // WHATWG URL normalizes raw /../ and /%2e%2e/ before FindMyWay extracts :owner;
+  // legitimate compare ranges (v1.0..v2.0) and encoded branch slashes (feat%2Ffoo) stay within :owner.
+  @requirement("REQ-GH-002", "GitHub REST routes enforce normalized :owner write isolation while preserving valid compare and branch paths")
   action handle_rest_request(
     req_host: Host,
     req_op: OpKind,
     owner: OwnerClass,
-    p_form: PathForm,
     aid: AppId,
     health: AppHealth
   ) {
@@ -143,49 +139,26 @@ spec GitHubProxyAuthz {
     host = req_host
     op = req_op
     actual_target = owner
-    path_form = p_form
     app_id = aid
     app_health = health
 
-    if p_form == EncodedTraversal {
-      decision = Denied403
-      token_used = NoToken
+    if req_op == RestReadGeneric {
+      decision = Forwarded200
+      token_used = PublicReadonly
     } else {
-      if req_op == RestReadGeneric {
-        decision = Forwarded200
-        token_used = PublicReadonly
-      } else {
-        if req_op == RestReadOwner {
-          if owner == External {
-            decision = Forwarded200
-            token_used = PublicReadonly
-          } else {
-            if owner == AllowedUninstalled {
-              if health == AppAuthError {
-                decision = UpstreamAuthErr502
-                token_used = NoToken
-              } else {
-                decision = Forwarded200
-                token_used = PublicReadonly
-              }
-            } else {
-              if health == AppAuthError {
-                decision = UpstreamAuthErr502
-                token_used = NoToken
-              } else {
-                decision = Forwarded200
-                if aid == AppA {
-                  token_used = AppTokenAppA
-                } else {
-                  token_used = AppTokenAppB
-                }
-              }
-            }
-          }
+      if req_op == RestReadOwner {
+        if owner == External {
+          decision = Forwarded200
+          token_used = PublicReadonly
         } else {
-          if owner == External or owner == AllowedUninstalled {
-            decision = Denied403
-            token_used = NoToken
+          if owner == AllowedUninstalled {
+            if health == AppAuthError {
+              decision = UpstreamAuthErr502
+              token_used = NoToken
+            } else {
+              decision = Forwarded200
+              token_used = PublicReadonly
+            }
           } else {
             if health == AppAuthError {
               decision = UpstreamAuthErr502
@@ -200,16 +173,28 @@ spec GitHubProxyAuthz {
             }
           }
         }
+      } else {
+        if owner == External or owner == AllowedUninstalled {
+          decision = Denied403
+          token_used = NoToken
+        } else {
+          if health == AppAuthError {
+            decision = UpstreamAuthErr502
+            token_used = NoToken
+          } else {
+            decision = Forwarded200
+            if aid == AppA {
+              token_used = AppTokenAppA
+            } else {
+              token_used = AppTokenAppB
+            }
+          }
+        }
       }
     }
     ensures phase == Evaluated
   }
 
-  // Hardened GraphQL AST handler:
-  // - Official graphql/language parser eliminates CR comment smuggling.
-  // - Only AST-referenced arguments/variables determine actual_target (decoy variables are ignored).
-  // - Mutations require a single allowed installed owner (MixedOwners, External, UnknownOwner -> 403).
-  // - Reads use App token only for a single AllowedInstalled owner; MixedOwners/External/UnknownOwner -> PublicReadonly.
   @requirement("REQ-GH-003", "GraphQL AST classification and single-owner mutation enforcement")
   action handle_graphql_request(
     req_op: OpKind,
@@ -224,7 +209,6 @@ spec GitHubProxyAuthz {
     host = ApiGitHub
     op = req_op
     actual_target = target
-    path_form = CleanPath
     app_id = aid
     app_health = health
 
@@ -256,7 +240,6 @@ spec GitHubProxyAuthz {
         }
       }
     } else {
-      // GraphQLMutation or GraphQLMalformed -> must resolve to exactly one AllowedInstalled owner
       if target == AllowedInstalled {
         if health == AppAuthError {
           decision = UpstreamAuthErr502
@@ -310,9 +293,9 @@ spec GitHubProxyAuthz {
     )
   }
 
-  @requirement("REQ-GH-SEC-004", "Encoded path traversal and duplicate ?service= HPP are always rejected with 403")
-  invariant TraversalAndHppAlwaysRejected {
-    (phase == Evaluated and (path_form == EncodedTraversal or op == GitInfoRefsDupService)) => (
+  @requirement("REQ-GH-SEC-004", "Duplicate ?service= HPP on /info/refs is always rejected with 403")
+  invariant GitHppAlwaysRejected {
+    (phase == Evaluated and op == GitInfoRefsDupService) => (
       decision == Denied403 and token_used == NoToken
     )
   }

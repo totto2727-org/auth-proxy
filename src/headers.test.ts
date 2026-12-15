@@ -7,8 +7,7 @@ import {
   gatewayNextProxyHeaderPolicy,
   hopByHopSanitizePolicy,
   internalServiceBindingHeaderPolicy,
-  sanitizeEffectHeaders,
-  sanitizeWebHeaders,
+  sanitizeHeaders,
 } from './headers.ts'
 
 describe('hop-by-hop and Gateway next() header sanitization', () => {
@@ -24,7 +23,7 @@ describe('hop-by-hop and Gateway next() header sanitization', () => {
         'x-github-api-version': '2022-11-28',
       })
 
-      const sanitized = sanitizeEffectHeaders(incoming, hopByHopSanitizePolicy)
+      const sanitized = sanitizeHeaders(incoming, hopByHopSanitizePolicy)
 
       expect({
         accept: sanitized['accept'],
@@ -67,7 +66,7 @@ describe('hop-by-hop and Gateway next() header sanitization', () => {
           'user-agent': 'gh-cli',
         })
 
-        const sanitized = sanitizeEffectHeaders(incoming, gatewayNextProxyHeaderPolicy)
+        const sanitized = sanitizeHeaders(incoming, gatewayNextProxyHeaderPolicy)
 
         expect({
           accept: sanitized['accept'],
@@ -107,7 +106,7 @@ describe('hop-by-hop and Gateway next() header sanitization', () => {
 describe('cross-origin and Service Binding header sanitization', () => {
   it.effect('strips Host and Forwarded/X-Forwarded-* headers while preserving business headers', () =>
     Effect.sync(() => {
-      const rawWebHeaders = new globalThis.Headers({
+      const incoming = Headers.fromInput({
         Accept: 'application/json',
         Authorization: 'Bearer spoofed',
         'CF-Access-Client-Id': 'spoofed-id',
@@ -125,8 +124,8 @@ describe('cross-origin and Service Binding header sanitization', () => {
         'X-Request-Id': 'req-123',
       })
 
-      const fatedbSanitized = sanitizeWebHeaders(rawWebHeaders, internalServiceBindingHeaderPolicy)
-      const browserSanitized = sanitizeEffectHeaders(
+      const fatedbSanitized = sanitizeHeaders(incoming, internalServiceBindingHeaderPolicy)
+      const browserSanitized = sanitizeHeaders(
         Headers.fromInput({
           'cf-access-jwt-assertion': 'spoofed-jwt',
           'content-type': 'application/json',
@@ -151,11 +150,13 @@ describe('cross-origin and Service Binding header sanitization', () => {
         'x-real-ip',
       ]
 
-      expect(strippedNames.map((name) => fatedbSanitized.has(name))).toStrictEqual(strippedNames.map(() => false))
+      expect(strippedNames.map((name) => Headers.has(fatedbSanitized, name))).toStrictEqual(
+        strippedNames.map(() => false),
+      )
       expect({
-        accept: fatedbSanitized.get('accept'),
-        contentType: fatedbSanitized.get('content-type'),
-        requestId: fatedbSanitized.get('x-request-id'),
+        accept: fatedbSanitized['accept'],
+        contentType: fatedbSanitized['content-type'],
+        requestId: fatedbSanitized['x-request-id'],
       }).toStrictEqual({
         accept: 'application/json',
         contentType: 'application/json',

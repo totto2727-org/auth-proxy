@@ -3,7 +3,7 @@ import { Array, Context, Data, Effect, Layer, Option, Predicate, Record, Result 
 import { HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
 import type { Headers, HttpMethod, HttpServerRequest } from 'effect/http'
 
-import { hopByHopSanitizePolicy, sanitizeEffectHeaders } from './headers.ts'
+import { hopByHopSanitizePolicy, sanitizeHeaders } from './headers.ts'
 
 export type UpstreamError = Data.TaggedEnum<{
   UpstreamFailure: {
@@ -48,7 +48,7 @@ export const UpstreamTransportDeny: Layer.Layer<UpstreamTransport> = Layer.succe
 const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
 
 export const stripHopByHopHeaders = (headers: Headers.Headers): Headers.Headers =>
-  sanitizeEffectHeaders(headers, hopByHopSanitizePolicy)
+  sanitizeHeaders(headers, hopByHopSanitizePolicy)
 
 const toHttpMethod = (method: string): Option.Option<HttpMethod.HttpMethod> => {
   if (method === 'GET') {

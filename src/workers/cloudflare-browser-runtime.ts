@@ -8,8 +8,8 @@ import type { CloudflareBrowserConfigEnv } from '#src/config.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
 import { createGatewayRuntime } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
-import { crossOriginDirectFetchHeaderPolicy, sanitizeEffectHeaders } from '#src/headers.ts'
-import { assertSafeEncodedPath, makeDomainProxyError, resolveTargetUrl } from '#src/proxy.ts'
+import { crossOriginDirectFetchHeaderPolicy, sanitizeHeaders } from '#src/headers.ts'
+import { makeDomainProxyError, resolveTargetUrl } from '#src/proxy.ts'
 import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
 import { forwardViaHttpClient } from '#src/upstream.ts'
@@ -34,7 +34,6 @@ export const cloudflareBrowserRoutes = [
       if (Option.isNone(targetUrl)) {
         return yield* Effect.fail(makeDomainProxyError.ProxyConfigInvalid({ reason: 'Missing target URL' }))
       }
-      yield* assertSafeEncodedPath(targetUrl.value.pathname)
       const { accountId: requestedAccountId } = yield* decodeAccountPathParams
       const configuredAccount = yield* CloudflareAccountId
       const allowedAccountId = yield* configuredAccount.accountId
@@ -48,7 +47,7 @@ export const cloudflareBrowserRoutes = [
       const bearerToken = yield* UpstreamBearerToken
       const token = yield* bearerToken.token
       const upstreamUrl = new URL(`${targetUrl.value.pathname}${targetUrl.value.search}`, cloudflareApiOrigin)
-      const sanitized = sanitizeEffectHeaders(request.headers, crossOriginDirectFetchHeaderPolicy)
+      const sanitized = sanitizeHeaders(request.headers, crossOriginDirectFetchHeaderPolicy)
       const headers = Headers.set(sanitized, 'authorization', `Bearer ${Redacted.value(token)}`)
       return yield* forwardViaHttpClient({
         headers,
