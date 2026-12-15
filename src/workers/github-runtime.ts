@@ -5,7 +5,7 @@ import type { HttpClient } from 'effect/http'
 
 import type { GitHubConfigEnv } from '#src/config.ts'
 import { GatewayAuthDeny } from '#src/gateway-auth.ts'
-import { createGatewayRuntime } from '#src/gateway-middleware.ts'
+import { createGatewayRuntime, UpstreamTransportFromGatewayNext } from '#src/gateway-middleware.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
 import { GitHubAppTokenProviderLive } from '#src/github-app.ts'
 import type { GitHubAppTokenProvider } from '#src/github-app.ts'
@@ -15,7 +15,6 @@ import { AuthProxyPolicyLive } from '#src/policy.ts'
 import type { AuthProxyPolicy } from '#src/policy.ts'
 import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
-import { UpstreamTransportDeny } from '#src/upstream.ts'
 import type { UpstreamTransport } from '#src/upstream.ts'
 
 export type GitHubProxyRouteServices =
@@ -52,8 +51,8 @@ export const createGitHubProxyRuntime = (): AuthProxyRuntime<GitHubConfigEnv> =>
   const staticAppLayer = GitHubProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults UpstreamTransport to fail-closed for direct fetch.
-    Layer.provideMerge(UpstreamTransportDeny),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root wires UpstreamTransportFromGatewayNext (fails closed without GatewayNextFetch).
+    Layer.provideMerge(UpstreamTransportFromGatewayNext),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides GitHubAppTokenProviderLive.
     Layer.provideMerge(GitHubAppTokenProviderLive),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature.

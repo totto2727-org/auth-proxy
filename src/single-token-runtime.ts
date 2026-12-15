@@ -1,13 +1,12 @@
 import { Context, Layer } from 'effect'
-import { HttpEffect, HttpRouter } from 'effect/http'
+import { FetchHttpClient, HttpEffect, HttpRouter } from 'effect/http'
 
 import { makeUpstreamBearerToken, UpstreamBearerToken } from './config.ts'
 import { GatewayAuthDeny } from './gateway-auth.ts'
-import { createGatewayRuntime } from './gateway-middleware.ts'
+import { createGatewayRuntime, UpstreamTransportFromGatewayNext } from './gateway-middleware.ts'
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { authProxyRouterConfig, dispatchWithRouter } from './router.ts'
 import type { HostProxyRouterShape } from './router.ts'
-import { UpstreamTransportDeny } from './upstream.ts'
 import type { UpstreamTransport } from './upstream.ts'
 
 export type SingleTokenProxyRouteServices = UpstreamBearerToken | UpstreamTransport
@@ -27,8 +26,10 @@ export const createSingleTokenProxyRuntime = <Env>(
   const staticAppLayer = routerLayer.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
-    // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults UpstreamTransport to fail-closed for direct fetch.
-    Layer.provideMerge(UpstreamTransportDeny),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root wires UpstreamTransportFromGatewayNext (fails closed without GatewayNextFetch).
+    Layer.provideMerge(UpstreamTransportFromGatewayNext),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient for Gateway next() transport.
+    Layer.provideMerge(FetchHttpClient.layer),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides strict HttpRouter.RouterConfig.
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
   )

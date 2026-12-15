@@ -1,15 +1,7 @@
 import type { GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Context, Data, Effect, Layer, Match, Option, Predicate, Stream } from 'effect'
-import {
-  Headers,
-  HttpBody,
-  HttpClient,
-  HttpClientError,
-  HttpClientRequest,
-  HttpClientResponse,
-  HttpServerResponse,
-} from 'effect/http'
-import type { HttpMethod, HttpServerRequest } from 'effect/http'
+import { Context, Data, Effect, Layer, Option } from 'effect'
+import { Headers, HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
+import type { FetchHttpClient, HttpMethod, HttpServerRequest } from 'effect/http'
 
 import { hopByHopSanitizePolicy, sanitizeHeaders } from './headers.ts'
 
@@ -47,7 +39,10 @@ export class UpstreamTransport extends Context.Service<UpstreamTransport, Upstre
   'auth-proxy/UpstreamTransport',
 ) {}
 
-const denyDirectFetch = Effect.fail(
+export const GatewayNextFetch =
+  Context.Service<Context.Service.Shape<typeof FetchHttpClient.Fetch>>('auth-proxy/GatewayNextFetch')
+
+export const denyDirectGatewayFetch: Effect.Effect<never, UpstreamError> = Effect.fail(
   makeUpstreamError.UpstreamForbidden({
     reason: 'Direct fetch upstream forwarding is disabled; use Cloudflare Gateway',
   }),
@@ -55,8 +50,8 @@ const denyDirectFetch = Effect.fail(
 
 // Default fail-closed transport for direct fetch() invocations that have no Gateway next() binding.
 export const UpstreamTransportDeny: Layer.Layer<UpstreamTransport> = Layer.succeed(UpstreamTransport, {
-  forward: () => denyDirectFetch,
-  forwardText: () => denyDirectFetch,
+  forward: () => denyDirectGatewayFetch,
+  forwardText: () => denyDirectGatewayFetch,
 })
 
 const methodHasBody = (method: string): boolean => method !== 'GET' && method !== 'HEAD'
@@ -177,49 +172,16 @@ export const forwardTextViaHttpClient = (
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(UpstreamTransport, Effect.map(HttpClient.HttpClient, makeUpstreamTransportFromHttpClient))
 
-const resolveWebBodyInit = (body: HttpBody.HttpBody): Effect.Effect<BodyInit | undefined> =>
-  Match.value(body).pipe(
-    Match.tag('Empty', () => Effect.succeed(undefined)),
-    Match.tag('Uint8Array', ({ body: bytes }) => Effect.succeed(new Uint8Array(bytes))),
-    Match.tag('Stream', ({ stream }) => Stream.toReadableStreamEffect(stream)),
-    Match.orElse(() => Effect.succeed(undefined)),
-  )
-
-export const makeWebTransportHttpClient = (
-  execute: (url: URL, init: RequestInit & { duplex?: 'half' }) => Promise<Response>,
-): HttpClient.HttpClient =>
-  HttpClient.make((request, url, signal) =>
-    Effect.gen(function* () {
-      const headers = Headers.remove(request.headers, 'content-length')
-      const body = yield* resolveWebBodyInit(request.body)
-      const init: RequestInit & { duplex?: 'half' } = Predicate.isNotNullish(body)
-        ? { body, duplex: 'half', headers, method: request.method, signal }
-        : { headers, method: request.method, signal }
-      const response = yield* Effect.tryPromise({
-        catch: (cause) =>
-          new HttpClientError.HttpClientError({
-            reason: new HttpClientError.TransportError({ cause, request }),
-          }),
-        try: async () => {
-          const upstream = await execute(url, init)
-          return upstream
-        },
-      })
-      return HttpClientResponse.fromWeb(request, response)
-    }),
-  )
-
 /*
  * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`.
- * Wrap `GatewayMiddlewareNext` in an isolated `HttpClient.HttpClient` so `UpstreamTransport` never mutates or
- * overrides `FetchHttpClient.Fetch` used by outbound GitHub API / App token calls.
+ * Adapt `GatewayMiddlewareNext` into `FetchHttpClient.Fetch` at this single boundary so `FetchHttpClient` handles
+ * body encoding, streaming, `duplex`, `signal`, `TransportError`, and `HttpClientResponse.fromWeb` uniformly.
  */
-export const makeGatewayNextUpstreamTransport = (continueToUpstream: GatewayMiddlewareNext): UpstreamTransportShape =>
-  makeUpstreamTransportFromHttpClient(
-    makeWebTransportHttpClient(async (url, init) => {
-      // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
-      const gatewayRequest = new Request(url, init)
-      const response = await continueToUpstream(gatewayRequest)
-      return response
-    }),
-  )
+export const makeGatewayNextFetch =
+  (continueToUpstream: GatewayMiddlewareNext): Context.Service.Shape<typeof FetchHttpClient.Fetch> =>
+  async (input, init) => {
+    // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
+    const request = new Request(input, init)
+    const response = await continueToUpstream(request)
+    return response
+  }

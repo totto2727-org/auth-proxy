@@ -3,6 +3,7 @@ import { Array, Effect, Layer, Match, Predicate, Ref, Stream } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import {
+  FetchHttpClient,
   HttpBody,
   HttpClient,
   HttpClientRequest,
@@ -25,12 +26,18 @@ import {
 } from '#tests/proxy-harness.ts'
 import type { ProxyTestHandler } from '#tests/proxy-harness.ts'
 
+import { UpstreamTransportFromGatewayNext } from './gateway-middleware.ts'
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { makeGitHubCredentialsLayer } from './github-credentials.ts'
 import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
 import { authProxyRouterConfig } from './router.ts'
-import { makeGatewayNextUpstreamTransport, UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
+import {
+  GatewayNextFetch,
+  makeGatewayNextFetch,
+  UpstreamTransport,
+  UpstreamTransportFromHttpClient,
+} from './upstream.ts'
 import {
   createGitHubProxyRuntime,
   dispatchGitHubProxyRequest,
@@ -145,20 +152,30 @@ const forwardThroughGatewayTransport = (
   Effect.gen(function* () {
     const originalRequest = yield* toWebRequest(clientRequest)
     const captured: Request[] = []
-    const transport = makeGatewayNextUpstreamTransport(async (forwarded) => {
+    const gatewayFetch = makeGatewayNextFetch(async (forwarded) => {
       captured.push(forwarded)
       const response = await Promise.resolve(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
       return response
     })
+    const gatewayLayer = UpstreamTransportFromGatewayNext.pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides FetchHttpClient for UpstreamTransportFromGatewayNext.
+      Layer.provide(FetchHttpClient.layer),
+    )
     const bodyUsedBeforeForward = originalRequest.bodyUsed
     const serverRequest = HttpServerRequest.fromWeb(originalRequest)
-    yield* transport
-      .forward({
+    yield* Effect.flatMap(UpstreamTransport, (transport) =>
+      transport.forward({
         headers: serverRequest.headers,
         request: serverRequest,
         targetUrl: new URL(originalRequest.url),
-      })
-      .pipe(Effect.orDie)
+      }),
+    ).pipe(
+      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides UpstreamTransportFromGatewayNext.
+      Effect.provide(gatewayLayer),
+      // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides per-request GatewayNextFetch.
+      Effect.provideService(GatewayNextFetch, gatewayFetch),
+      Effect.orDie,
+    )
     const [forwarded] = captured
     const forwardedBody = yield* readRequestText(forwarded)
     return { bodyUsedBeforeForward, forwardedBody }
