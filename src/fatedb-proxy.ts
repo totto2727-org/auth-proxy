@@ -20,15 +20,12 @@ export const makeFateDbFetch = (
   fatedb: FateDbFetcher | undefined,
 ): Context.Service.Shape<typeof FetchHttpClient.Fetch> => {
   if (Predicate.isNullish(fatedb)) {
+    // oxlint-disable-next-line typescript/require-await -- FetchHttpClient.Fetch requires a Promise-returning function; throwing inside async rejects cleanly without a dummy await.
     return async () => {
-      await Promise.resolve()
       throw new FateDbBindingUnavailableError({ message: 'FATEDB binding is unavailable' })
     }
   }
-  return async (input, init) => {
-    const response = await fatedb.fetch(input, init)
-    return response
-  }
+  return async (input, init) => fatedb.fetch(input, init)
 }
 
 export const fatedbRoutes = [

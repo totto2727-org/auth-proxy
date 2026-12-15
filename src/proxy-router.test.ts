@@ -4,6 +4,8 @@ import { Data, Effect, Option, Ref } from 'effect'
 import { Headers, HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
+  asyncThrow,
+  asyncValue,
   cloudflareBrowserTestEnv,
   expectedBasic,
   invokeProxyHandler,
@@ -89,12 +91,8 @@ const readResponseText = (response: Response): Effect.Effect<string> =>
     return text
   })
 
-const unusedGatewayNext: GatewayMiddlewareNext = async () => {
-  const response = await Promise.resolve(
-    toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })),
-  )
-  return response
-}
+const unusedGatewayNext: GatewayMiddlewareNext = async () =>
+  asyncValue(toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })))
 
 const makeAuthedRequest = (url: string, method: 'GET' | 'POST'): HttpClientRequest.HttpClientRequest =>
   HttpClientRequest.make(method)(url).pipe(HttpClientRequest.setHeader('authorization', 'Bearer dummy-client-token'))
@@ -435,10 +433,9 @@ describe('auth-proxy-cloudflare-browser worker', () => {
           const nextCalls: string[] = []
           const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
             nextCalls.push(forwarded.url)
-            const response = await Promise.resolve(
+            return asyncValue(
               toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusForbidden })),
             )
-            return response
           }
 
           const directFetchRes = yield* invokeRuntimeFetch(
@@ -447,10 +444,7 @@ describe('auth-proxy-cloudflare-browser worker', () => {
             cloudflareBrowserTestEnv,
           )
           const unauthGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () => {
-              const none = await Promise.resolve(Option.getOrNull(Option.none()))
-              return none
-            }),
+            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none()))),
             env: cloudflareBrowserTestEnv,
             next: trackingNext,
             request: makeBrowserMarkdownRequest(),
@@ -528,20 +522,16 @@ describe('auth-proxy-fatedb worker', () => {
           )
           const directFetchRes = yield* invokeRuntimeFetch(runtime, makeFateDbRequest(), fatedbEnv)
           const unauthenticatedGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () => {
-              const none = await Promise.resolve(Option.getOrNull(Option.none()))
-              return none
-            }),
+            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none()))),
             env: fatedbEnv,
             next: unusedGatewayNext,
             request: makeFateDbRequest(),
             runtime,
           })
           const failedIdentityGatewayRes = yield* invokeGateway({
-            context: makeTestGatewayContext(async () => {
-              await Promise.resolve()
-              throw new TestIdentityLookupError({ message: 'identity lookup failed' })
-            }),
+            context: makeTestGatewayContext(async () =>
+              asyncThrow(new TestIdentityLookupError({ message: 'identity lookup failed' })),
+            ),
             env: fatedbEnv,
             next: unusedGatewayNext,
             request: makeFateDbRequest(),

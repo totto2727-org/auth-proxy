@@ -48,19 +48,21 @@ import { ProjektorProxyRouterLive } from '#src/workers/projektor-runtime.ts'
 const httpsPort = 443
 const testSourcePort = 50_000
 
+// oxlint-disable-next-line typescript/require-await -- Satisfies Promise-returning Cloudflare Gateway test callback contracts without dummy await.
+export const asyncValue = async <A>(value: A): Promise<A> => value
+
+// oxlint-disable-next-line typescript/require-await -- Satisfies Promise-returning Cloudflare Gateway test callback contracts without dummy await.
+export const asyncThrow = async (error: unknown): Promise<never> => {
+  throw error
+}
+
 export const makeTestGatewayContext = (
-  identityFn: GatewayMiddlewareContext['identity'] = async () => {
-    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
-    return result
-  },
+  identityFn: GatewayMiddlewareContext['identity'] = async () => asyncValue({ email: 'agent@totto2727.dev' }),
   overrides?: Partial<Pick<GatewayMiddlewareContext, 'accountId' | 'host' | 'policyId' | 'sni' | 'uri'>>,
 ): GatewayMiddlewareContext => {
   const base: GatewayMiddlewareContext = {
     accountId: overrides?.accountId ?? 'test-account',
-    devicePosture: async () => {
-      const result = await Promise.resolve({ checks: { passed: [] } })
-      return result
-    },
+    devicePosture: async () => asyncValue({ checks: { passed: [] } }),
     domainCategories: [],
     dstIp: '1.1.1.1',
     dstPort: httpsPort,

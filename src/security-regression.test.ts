@@ -5,6 +5,7 @@ import { Headers, HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
   appInstallationToken,
+  asyncValue,
   cloudflareBrowserTestEnv,
   context7TestEnv,
   githubTestEnv,
@@ -43,12 +44,8 @@ const isPureReadQuery = (result: ReturnType<typeof classifyGraphQLDocument>): bo
     Match.exhaustive,
   )
 
-const unusedNext: GatewayMiddlewareNext = async () => {
-  const response = await Promise.resolve(
-    toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusOk })),
-  )
-  return response
-}
+const unusedNext: GatewayMiddlewareNext = async () =>
+  asyncValue(toWebResponse(HttpServerResponse.text('unexpected-next', { status: httpStatusOk })))
 
 const invokeFetch = <Env>(
   runtime: AuthProxyRuntime<Env>,
@@ -100,8 +97,7 @@ describe('gatewayAuth enforcement across split workers', () => {
         const nextCalls: string[] = []
         const trackingNext: GatewayMiddlewareNext = async (forwarded) => {
           nextCalls.push(forwarded.url)
-          const response = await Promise.resolve(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-          return response
+          return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
         }
 
         const directFetchResponses = yield* Effect.all([
@@ -121,25 +117,17 @@ describe('gatewayAuth enforcement across split workers', () => {
 
         const unauthGatewayResponses = yield* Effect.all([
           invokeGw(projektorRuntime, {
-            context: makeTestGatewayContext(
-              async () => {
-                const none = await Promise.resolve(Option.getOrNull(Option.none()))
-                return none
-              },
-              { host: 'projektor-api.totto2727.dev' },
-            ),
+            context: makeTestGatewayContext(async () => asyncValue(Option.getOrNull(Option.none())), {
+              host: 'projektor-api.totto2727.dev',
+            }),
             env: projektorTestEnv,
             next: trackingNext,
             request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
           }),
           invokeGw(projektorRuntime, {
-            context: makeTestGatewayContext(
-              async () => {
-                const blankIdentity = await Promise.resolve({ email: '   ' })
-                return blankIdentity
-              },
-              { host: 'projektor-api.totto2727.dev' },
-            ),
+            context: makeTestGatewayContext(async () => asyncValue({ email: '   ' }), {
+              host: 'projektor-api.totto2727.dev',
+            }),
             env: projektorTestEnv,
             next: trackingNext,
             request: HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'),
@@ -360,10 +348,7 @@ describe('fatedb service binding header sanitization', () => {
         const fatedb: FateDbFetcher = {
           fetch: async (_input, init) => {
             seenHeaders.push(Headers.fromInput(init?.headers))
-            const response = await Promise.resolve(
-              toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })),
-            )
-            return response
+            return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
           },
         }
         const fatedbEnv = { FATEDB: fatedb }

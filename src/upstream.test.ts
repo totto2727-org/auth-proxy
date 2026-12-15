@@ -15,6 +15,7 @@ import {
 
 import {
   appInstallationToken,
+  asyncValue,
   GatewayAuthAllow,
   githubTestEnv,
   invokeProxyHandler,
@@ -154,8 +155,7 @@ const forwardThroughGatewayTransport = (
     const captured: Request[] = []
     const gatewayFetch = makeGatewayNextFetch(async (forwarded) => {
       captured.push(forwarded)
-      const response = await Promise.resolve(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-      return response
+      return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
     })
     const gatewayLayer = UpstreamTransportFromGatewayNext.pipe(
       // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides FetchHttpClient for UpstreamTransportFromGatewayNext.
@@ -191,10 +191,7 @@ describe('graphql request.text forwarding via gateway next()', () => {
         const forwardedRequests: Request[] = []
         const next = async (request: Request): Promise<Response> => {
           forwardedRequests.push(request)
-          const response = await Promise.resolve(
-            toWebResponse(HttpServerResponse.text('gateway-ok', { status: httpStatusOk })),
-          )
-          return response
+          return asyncValue(toWebResponse(HttpServerResponse.text('gateway-ok', { status: httpStatusOk })))
         }
         const context = makeTestGatewayContext(undefined, {
           host: 'api.github.com',

@@ -5,6 +5,7 @@ import { HttpClientRequest, HttpServerResponse } from 'effect/http'
 
 import {
   appInstallationToken,
+  asyncValue,
   invokeProxyHandler,
   makeCloudflareBrowserTestHandler,
   makeContext7TestHandler,
@@ -27,18 +28,12 @@ const testSourcePort = 50_000
 
 const makeProjektorGatewayContext = (): GatewayMiddlewareContext => ({
   accountId: 'test-account',
-  devicePosture: async () => {
-    const result = await Promise.resolve({ checks: { passed: [] } })
-    return result
-  },
+  devicePosture: async () => asyncValue({ checks: { passed: [] } }),
   domainCategories: [],
   dstIp: '1.1.1.1',
   dstPort: httpsPort,
   host: 'projektor-api.totto2727.dev',
-  identity: async () => {
-    const result = await Promise.resolve({ email: 'agent@totto2727.dev' })
-    return result
-  },
+  identity: async () => asyncValue({ email: 'agent@totto2727.dev' }),
   networkProtocol: 'tcp',
   policyId: '00000000-0000-0000-0000-000000000000',
   srcIp: '10.0.0.1',
@@ -207,8 +202,7 @@ describe('per-request env isolation', () => {
         const seenAuths: (string | undefined)[] = []
         const captureNext: GatewayMiddlewareNext = async (forwarded) => {
           seenAuths.push(forwarded.headers.get('authorization') ?? undefined)
-          const response = await Promise.resolve(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
-          return response
+          return asyncValue(toWebResponse(HttpServerResponse.text('ok', { status: httpStatusOk })))
         }
 
         const firstRequest = yield* toWebRequest(HttpClientRequest.get('https://projektor-api.totto2727.dev/v1/issues'))
