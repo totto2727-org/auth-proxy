@@ -1,6 +1,6 @@
-import { Array, Data, Effect, Match, Option } from 'effect'
+import { Array, Data, Effect, Match, Option, Predicate, Record } from 'effect'
 import type { Schema } from 'effect'
-import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
+import { Headers, HttpClientError, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
 import type { HttpMethod, HttpServerError } from 'effect/http'
 
 import { gatewayNextProxyHeaderPolicy, sanitizeHeaders } from './headers.ts'
@@ -112,6 +112,42 @@ export const forwardTextWithInjectedHeader = ({
     return yield* transport.forwardText({ ...prepared, bodyText })
   })
 
+const httpClientErrorReasonKind = (reason: HttpClientError.HttpClientErrorReason): string =>
+  Match.value(reason).pipe(
+    Match.tagsExhaustive({
+      DecodeError: () => 'DecodeError',
+      EmptyBodyError: () => 'EmptyBodyError',
+      EncodeError: () => 'EncodeError',
+      InvalidUrlError: () => 'InvalidUrlError',
+      StatusCodeError: () => 'StatusCodeError',
+      TransportError: () => 'TransportError',
+    }),
+  )
+
+const describeErrorDetails = (cause: unknown): [string, string][] =>
+  Predicate.isError(cause)
+    ? [
+        ['causeName', cause.name],
+        ['causeMessage', cause.message],
+      ]
+    : []
+
+// Extracts non-secret transport diagnostics only; never logs HttpClientRequest headers or query parameters.
+const describeUpstreamFailure = (cause: unknown): Record<string, string> => {
+  if (HttpClientError.isHttpClientError(cause)) {
+    const { reason } = cause
+    const descriptionEntry: [string, string][] = Predicate.isNotNullish(reason.description)
+      ? [['description', reason.description]]
+      : []
+    return Record.fromEntries([
+      ['reason', httpClientErrorReasonKind(reason)],
+      ...descriptionEntry,
+      ...describeErrorDetails(reason.cause),
+    ])
+  }
+  return Record.fromEntries(describeErrorDetails(cause))
+}
+
 export const catchProxyRouteErrorsMiddleware =
   (
     unmatchedMessage: (request: HttpServerRequest.HttpServerRequest, targetUrl: URL) => string,
@@ -141,7 +177,11 @@ export const catchProxyRouteErrorsMiddleware =
         ProxyMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
         SchemaError: () =>
           Effect.succeed(errorResponse(httpStatusForbidden, 'Request parameters rejected by proxy policy')),
-        UpstreamFailure: () => Effect.succeed(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
+        UpstreamFailure: (error) =>
+          Effect.logError(error.message).pipe(
+            Effect.annotateLogs(describeUpstreamFailure(error.cause)),
+            Effect.as(errorResponse(httpStatusBadGateway, 'Upstream request failed')),
+          ),
         UpstreamForbidden: (error) => Effect.succeed(errorResponse(httpStatusForbidden, error.reason)),
         UpstreamMethodNotAllowed: (error) => Effect.succeed(errorResponse(httpStatusMethodNotAllowed, error.reason)),
       }),

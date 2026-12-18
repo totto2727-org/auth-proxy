@@ -1,5 +1,5 @@
 import type { GatewayMiddlewareNext } from '@cloudflare/zt-types'
-import { Context, Data, Effect, Layer, Option } from 'effect'
+import { Context, Data, Effect, Layer, Option, Predicate } from 'effect'
 import { Headers, HttpBody, HttpClient, HttpClientRequest, HttpServerResponse } from 'effect/http'
 import type { FetchHttpClient, HttpMethod, HttpServerRequest } from 'effect/http'
 
@@ -172,16 +172,26 @@ export const forwardTextViaHttpClient = (
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(UpstreamTransport, Effect.map(HttpClient.HttpClient, makeUpstreamTransportFromHttpClient))
 
+const detachedAbortSignal = Option.getOrNull(Option.none<AbortSignal>())
+
 /*
- * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`.
- * Adapt `GatewayMiddlewareNext` into `FetchHttpClient.Fetch` at this single boundary so `FetchHttpClient` handles
- * body encoding, streaming, `duplex`, `signal`, `TransportError`, and `HttpClientResponse.fromWeb` uniformly.
+ * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`
+ * across a Workers RPC boundary where `AbortSignal` serialization is disabled (`DataCloneError`).
+ * Adapt `GatewayMiddlewareNext` into `FetchHttpClient.Fetch` at this single boundary: honor pre-aborted signals,
+ * detach `signal` on the forwarded `Request` so RPC serialization succeeds, and let `FetchHttpClient` handle
+ * body encoding, streaming, `duplex`, `TransportError`, and `HttpClientResponse.fromWeb` uniformly.
  */
 export const makeGatewayNextFetch =
   (continueToUpstream: GatewayMiddlewareNext): Context.Service.Shape<typeof FetchHttpClient.Fetch> =>
   async (input, init) => {
+    if (Predicate.isNotNullish(init?.signal)) {
+      init.signal.throwIfAborted()
+    }
+    const requestInit: RequestInit = Predicate.isNotNullish(init)
+      ? { ...init, signal: detachedAbortSignal }
+      : { signal: detachedAbortSignal }
     // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
-    const request = new Request(input, init)
+    const request = new Request(input, requestInit)
     const response = await continueToUpstream(request)
     return response
   }

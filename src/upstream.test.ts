@@ -1,8 +1,16 @@
 import { describe, expect, it } from '@effect/vitest'
-import { Array, Effect, Layer, Match, Predicate, Ref, Stream } from 'effect'
+import { Array, Effect, Exit, Layer, Logger, Match, Predicate, Ref, Stream } from 'effect'
 import type { Scope } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import { HttpBody, HttpClient, HttpClientRequest, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effect/http'
+import {
+  HttpBody,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from 'effect/http'
 
 import {
   appInstallationToken,
@@ -19,10 +27,16 @@ import type { CapturedGatewayNext, ProxyTestHandler } from '#tests/proxy-harness
 
 import { GitHubAppTokenProviderStatic } from './github-app.ts'
 import { makeGitHubCredentialsLayer } from './github-credentials.ts'
-import { httpStatusForbidden, httpStatusOk } from './http-status.ts'
+import { httpStatusBadGateway, httpStatusForbidden, httpStatusOk } from './http-status.ts'
 import { AuthProxyPolicyLive } from './policy.ts'
+import { catchProxyRouteErrorsMiddleware } from './proxy.ts'
 import { authProxyRouterConfig } from './router.ts'
-import { UpstreamTransport, UpstreamTransportFromHttpClient } from './upstream.ts'
+import {
+  makeGatewayNextFetch,
+  makeUpstreamError,
+  UpstreamTransport,
+  UpstreamTransportFromHttpClient,
+} from './upstream.ts'
 import {
   createGitHubProxyRuntime,
   dispatchGitHubProxyRequest,
@@ -272,5 +286,114 @@ describe('non-graphql streaming and graphql fail-closed invariants', () => {
         expect(forwarded).toStrictEqual([])
       }),
     ),
+  )
+})
+
+describe('gateway next() AbortSignal detachment', () => {
+  it.effect('detaches AbortSignal from forwarded Request so Workers RPC next() does not fail with DataCloneError', () =>
+    Effect.gen(function* () {
+      const capturedSignals: AbortSignal[] = []
+      const gatewayFetch = makeGatewayNextFetch(async (forwarded) => {
+        capturedSignals.push(forwarded.signal)
+        const response = await Promise.resolve(
+          HttpServerResponse.toWeb(HttpServerResponse.text('gateway-ok', { status: httpStatusOk })),
+        )
+        return response
+      })
+
+      const urlController = new AbortController()
+      const urlResponse = yield* runPromise(async () =>
+        gatewayFetch(new URL('https://api.github.com/zen'), {
+          method: 'GET',
+          signal: urlController.signal,
+        }),
+      )
+      urlController.abort('caller aborted after dispatch')
+
+      const reqController = new AbortController()
+      // oxlint-disable-next-line rules/no-web-http -- Regression test constructs a Web Request carrying an AbortSignal to verify signal detachment.
+      const inputRequestWithSignal = new Request('https://api.github.com/zen', {
+        method: 'GET',
+        signal: reqController.signal,
+      })
+      const reqResponse = yield* runPromise(async () => gatewayFetch(inputRequestWithSignal))
+      reqController.abort('input request signal aborted after dispatch')
+
+      expect([urlResponse.status, reqResponse.status]).toStrictEqual([httpStatusOk, httpStatusOk])
+      expect(capturedSignals.map((signal) => signal.aborted)).toStrictEqual([false, false])
+    }),
+  )
+
+  it.effect('rejects pre-aborted signals without calling gateway next()', () =>
+    Effect.gen(function* () {
+      const called = yield* Ref.make(false)
+      const gatewayFetch = makeGatewayNextFetch(async () => {
+        // oxlint-disable-next-line rules/no-effect-runtime-run -- Test stub tracks unexpected gateway next() invocation.
+        await Effect.runPromise(Ref.set(called, true))
+        return HttpServerResponse.toWeb(HttpServerResponse.text('unexpected', { status: httpStatusOk }))
+      })
+
+      const controller = new AbortController()
+      controller.abort('already aborted')
+
+      const exit = yield* Effect.exit(
+        Effect.tryPromise(async () =>
+          gatewayFetch(new URL('https://api.github.com/zen'), {
+            method: 'GET',
+            signal: controller.signal,
+          }),
+        ),
+      )
+
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(yield* Ref.get(called)).toBe(false)
+    }),
+  )
+})
+
+describe('upstream failure diagnostics', () => {
+  it.effect('logs non-secret diagnostic details for UpstreamFailure without leaking Authorization headers', () =>
+    Effect.gen(function* () {
+      const secretToken = 'ghp_super_secret_should_never_be_logged'
+      const targetUrl = new URL('https://api.github.com/zen')
+      const outgoingRequest = HttpClientRequest.get(targetUrl.toString()).pipe(
+        HttpClientRequest.setHeader('authorization', `Bearer ${secretToken}`),
+      )
+      const clientError = new HttpClientError.HttpClientError({
+        reason: new HttpClientError.TransportError({
+          cause: new DOMException('AbortSignal serialization is not enabled.', 'DataCloneError'),
+          request: outgoingRequest,
+        }),
+      })
+      const capturedLogs: string[] = []
+      const capturingLogger = Logger.map(Logger.formatJson, (json) => {
+        capturedLogs.push(json)
+      })
+      const serverRequest = HttpServerRequest.fromClientRequest(HttpClientRequest.get(targetUrl.toString()))
+
+      const response = yield* Effect.fail(
+        makeUpstreamError.UpstreamFailure({
+          cause: clientError,
+          message: `Upstream request to ${targetUrl.host} failed`,
+        }),
+      ).pipe(
+        catchProxyRouteErrorsMiddleware(() => 'unmatched', targetUrl),
+        // oxlint-disable-next-line rules/no-effect-provide -- Unit test provides HttpServerRequest for error middleware.
+        Effect.provideService(HttpServerRequest.HttpServerRequest, serverRequest),
+        // oxlint-disable-next-line rules/no-effect-provide -- Unit test installs JSON logger to assert non-secret diagnostic logs.
+        Effect.provide(Logger.layer([capturingLogger])),
+      )
+
+      const combinedLogs = capturedLogs.join('\n')
+
+      expect([response.status, capturedLogs.length]).toStrictEqual([httpStatusBadGateway, 1])
+      expect([
+        combinedLogs.includes('Upstream request to api.github.com failed'),
+        combinedLogs.includes('TransportError'),
+        combinedLogs.includes('DataCloneError'),
+        combinedLogs.includes('AbortSignal serialization is not enabled.'),
+      ]).toStrictEqual([true, true, true, true])
+      expect(combinedLogs).not.toContain(secretToken)
+    }),
   )
 })
