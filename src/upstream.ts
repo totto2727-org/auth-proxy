@@ -172,8 +172,6 @@ export const forwardTextViaHttpClient = (
 export const UpstreamTransportFromHttpClient: Layer.Layer<UpstreamTransport, never, HttpClient.HttpClient> =
   Layer.effect(UpstreamTransport, Effect.map(HttpClient.HttpClient, makeUpstreamTransportFromHttpClient))
 
-const detachedAbortSignal = Option.getOrNull(Option.none<AbortSignal>())
-
 /*
  * Cloudflare Gateway Forward (`@cloudflare/zt-types`) requires calling `next(request: Request): Promise<Response>`
  * across a Workers RPC boundary where `AbortSignal` serialization is disabled (`DataCloneError`).
@@ -187,9 +185,8 @@ export const makeGatewayNextFetch =
     if (Predicate.isNotNullish(init?.signal)) {
       init.signal.throwIfAborted()
     }
-    const requestInit: RequestInit = Predicate.isNotNullish(init)
-      ? { ...init, signal: detachedAbortSignal }
-      : { signal: detachedAbortSignal }
+    // oxlint-disable-next-line unicorn/no-null -- Web Fetch API requires signal: null to detach an inherited AbortSignal even when input is a Request.
+    const requestInit: RequestInit = Predicate.isNotNullish(init) ? { ...init, signal: null } : { signal: null }
     // oxlint-disable-next-line rules/no-web-http -- Cloudflare Gateway next() strictly requires a native Web Request instance.
     const request = new Request(input, requestInit)
     const response = await continueToUpstream(request)
