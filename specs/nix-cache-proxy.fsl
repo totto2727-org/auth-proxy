@@ -1,0 +1,219 @@
+// Formal specification of auth-proxy-nix-cache.
+// Mirrors src/nix-cache-proxy.ts, src/nix-cache-format.ts, and src/workers/nix-cache-runtime.ts 1-to-1:
+// - Host allowlist: nix-cache-api.totto2727.dev
+// - Middleware: requireGatewayAuthMiddleware (GatewayAuthDeny on direct fetch)
+// - Methods: GET, HEAD, PUT (405 Method Not Allowed for other methods)
+// - Paths: /nix-cache-info, /<32-char-nixbase32>.narinfo, /nar/<valid-nar-filename> (no query strings)
+// - Writes: R2 persistence + Cache API invalidation; .narinfo writes require valid fields, store hash match, and Ed25519 signing
+// - Egress: private R2 bucket + Worker Cache API only; never invokes Gateway next()
+
+@requirement("REQ-NIX-000", "auth-proxy-nix-cache GatewayAuth enforcement, path/method policy, R2 isolation, and Worker-side Ed25519 narinfo signing")
+spec NixCacheProxy {
+  enum Phase { Idle, Handled }
+  enum Host { HNixCache, HOther }
+  enum Method { MGet, MHead, MPut, MOther }
+  enum TargetPath { PCacheInfo, PNarInfo, PNar, PMalformed, PUnmatched }
+  enum Outcome {
+    Pending,
+    ServedRead,
+    WroteCacheInfo,
+    WroteNar,
+    WroteSignedNarinfo,
+    Denied400,
+    Denied403,
+    Denied404,
+    Denied405,
+    Denied500
+  }
+
+  state {
+    phase: Phase,
+    host: Host,
+    gw_authed: Bool,
+    method: Method,
+    target_path: TargetPath,
+    has_query: Bool,
+    metadata_valid: Bool,
+    signing_key_valid: Bool,
+    called_next: Bool,
+    accessed_r2: Bool,
+    narinfo_signed: Bool,
+    cache_invalidated: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    host = HNixCache
+    gw_authed = true
+    method = MGet
+    target_path = PCacheInfo
+    has_query = false
+    metadata_valid = true
+    signing_key_valid = true
+    called_next = false
+    accessed_r2 = false
+    narinfo_signed = false
+    cache_invalidated = false
+    outcome = Pending
+  }
+
+  @requirement("REQ-NIX-001", "Enforce GatewayAuth, method/path/query validation, R2 access, Cache API invalidation, and narinfo signing")
+  action handle_request(
+    req_host: Host,
+    authed: Bool,
+    req_method: Method,
+    req_path: TargetPath,
+    req_has_query: Bool,
+    req_metadata_valid: Bool,
+    req_signing_key_valid: Bool
+  ) {
+    requires phase == Idle
+    phase = Handled
+    host = req_host
+    gw_authed = authed
+    method = req_method
+    target_path = req_path
+    has_query = req_has_query
+    metadata_valid = req_metadata_valid
+    signing_key_valid = req_signing_key_valid
+    called_next = false
+
+    if req_host != HNixCache or not authed or req_path == PUnmatched {
+      accessed_r2 = false
+      narinfo_signed = false
+      cache_invalidated = false
+      outcome = Denied403
+    } else {
+      if req_method == MOther {
+        accessed_r2 = false
+        narinfo_signed = false
+        cache_invalidated = false
+        outcome = Denied405
+      } else {
+        if req_has_query {
+          accessed_r2 = false
+          narinfo_signed = false
+          cache_invalidated = false
+          outcome = Denied400
+        } else {
+          if req_path == PMalformed {
+            accessed_r2 = false
+            narinfo_signed = false
+            cache_invalidated = false
+            if req_method == MPut {
+              outcome = Denied400
+            } else {
+              outcome = Denied404
+            }
+          } else {
+            if req_method == MGet or req_method == MHead {
+              accessed_r2 = true
+              narinfo_signed = false
+              cache_invalidated = false
+              outcome = ServedRead
+            } else {
+              if req_path == PCacheInfo {
+                narinfo_signed = false
+                if not req_metadata_valid {
+                  accessed_r2 = false
+                  cache_invalidated = false
+                  outcome = Denied400
+                } else {
+                  accessed_r2 = true
+                  cache_invalidated = true
+                  outcome = WroteCacheInfo
+                }
+              } else {
+                if req_path == PNar {
+                  accessed_r2 = true
+                  narinfo_signed = false
+                  cache_invalidated = true
+                  outcome = WroteNar
+                } else {
+                  if not req_signing_key_valid {
+                    accessed_r2 = false
+                    narinfo_signed = false
+                    cache_invalidated = false
+                    outcome = Denied500
+                  } else {
+                    if not req_metadata_valid {
+                      accessed_r2 = false
+                      narinfo_signed = false
+                      cache_invalidated = false
+                      outcome = Denied400
+                    } else {
+                      accessed_r2 = true
+                      narinfo_signed = true
+                      cache_invalidated = true
+                      outcome = WroteSignedNarinfo
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    ensures phase == Handled
+    ensures not called_next
+  }
+
+  @requirement("REQ-NIX-002", "Reset per-request state for next invocation")
+  action finish_request() {
+    requires phase == Handled
+    phase = Idle
+    outcome = Pending
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-NIX-SEC-001", "R2 storage access requires matched host and verified GatewayAuth")
+  invariant AuthBeforeStorage {
+    (phase == Handled and accessed_r2) => (
+      host == HNixCache and gw_authed
+    )
+  }
+
+  @requirement("REQ-NIX-SEC-002", "auth-proxy-nix-cache never invokes Gateway next()")
+  invariant NeverCallsNext {
+    phase == Handled => not called_next
+  }
+
+  @requirement("REQ-NIX-SEC-003", "R2 writes require valid nix-cache object path, no query string, and Cache API invalidation")
+  invariant WriteRequiresValidPathAndCacheInvalidation {
+    (phase == Handled and (outcome == WroteCacheInfo or outcome == WroteNar or outcome == WroteSignedNarinfo)) => (
+      method == MPut and not has_query and
+      (target_path == PCacheInfo or target_path == PNar or target_path == PNarInfo) and
+      cache_invalidated and accessed_r2
+    )
+  }
+
+  @requirement("REQ-NIX-SEC-004", "Persisted narinfo objects are always validated and signed with a valid Ed25519 key")
+  invariant NarinfoWriteAlwaysSigned {
+    (phase == Handled and outcome == WroteSignedNarinfo) => (
+      target_path == PNarInfo and metadata_valid and signing_key_valid and narinfo_signed and cache_invalidated
+    )
+  }
+
+  @requirement("REQ-NIX-SEC-005", "Unsupported HTTP methods never access R2")
+  invariant UnsupportedMethodsNeverAccessR2 {
+    (phase == Handled and method == MOther) => not accessed_r2
+  }
+
+  @requirement("REQ-NIX-001", "Authenticated binary cache read is reachable")
+  reachable ReachRead {
+    phase == Handled and outcome == ServedRead
+  }
+
+  @requirement("REQ-NIX-001", "Authenticated NAR streaming upload is reachable")
+  reachable ReachPutNar {
+    phase == Handled and outcome == WroteNar
+  }
+
+  @requirement("REQ-NIX-001", "Authenticated Worker-signed narinfo upload is reachable")
+  reachable ReachPutSignedNarinfo {
+    phase == Handled and outcome == WroteSignedNarinfo
+  }
+}

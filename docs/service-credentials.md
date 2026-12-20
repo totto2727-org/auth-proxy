@@ -1,6 +1,6 @@
 # Service API Credentials Setup
 
-This guide explains the required permissions, excluded permissions, and issuance steps for the four service API tokens that each dedicated single-token `auth-proxy-*` Worker (`auth-proxy-cloudflare-browser`, `auth-proxy-context7`, `auth-proxy-monid`, `auth-proxy-projektor`) injects as a Bearer token.
+This guide explains the required permissions, excluded permissions, and issuance steps for the service secrets bound to the dedicated `auth-proxy-*` Workers (`auth-proxy-cloudflare-browser`, `auth-proxy-context7`, `auth-proxy-monid`, `auth-proxy-projektor`, and `auth-proxy-nix-cache`).
 
 | Name                           | Kind   | Target hosts / paths                                                                              | Required permissions / scope                                                                                                        | How to get the value                                                                |
 | ------------------------------ | ------ | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -8,8 +8,9 @@ This guide explains the required permissions, excluded permissions, and issuance
 | `CONTEXT7_API_KEY`             | Secret | `context7.com`, `mcp.context7.com`                                                                | Read-only API key (**Write access** unchecked); scoped to its teamspace and bounded by the creator's role                           | [§2. Create `CONTEXT7_API_KEY`](#2-create-context7_api_key)                         |
 | `MONID_API_KEY`                | Secret | `api.monid.ai`                                                                                    | `Runs` (`create`, `get`, `list`, `update`), `Resources` (`read`, `create`, `update`, `delete`), `Wallet` (`read`), `Usage` (`read`) | [§3. Create `MONID_API_KEY`](#3-create-monid_api_key)                               |
 | `PROJEKTOR_API_TOKEN`          | Secret | `projektor-api.totto2727.dev`                                                                     | Workspace-scoped token with `["read", "write"]` (or `["read"]` for read-only); bounded by the issuing user's workspace role         | [§4. Create `PROJEKTOR_API_TOKEN`](#4-create-projektor_api_token)                   |
+| `NIX_CACHE_SIGNING_KEY`        | Secret | `nix-cache-api.totto2727.dev` (`/nix-cache-info`, `/*.narinfo`, `/nar/*`)                         | Dedicated Nix Ed25519 secret keypair (`<key-name>:<base64-64byte-keypair>`) used only for Worker-side `.narinfo` signing            | [§5. Create `NIX_CACHE_SIGNING_KEY`](#5-create-nix_cache_signing_key)               |
 
-The shared Bearer-token injector is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts) and each service's dedicated route definition lives in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts), [`src/workers/context7-runtime.ts`](../src/workers/context7-runtime.ts), [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts), and [`src/workers/projektor-runtime.ts`](../src/workers/projektor-runtime.ts). Register all four secrets as described in [§5](#5-register-the-secrets-in-the-production-environment).
+The shared Bearer-token injector is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts), the Nix binary cache Worker lives in [`src/nix-cache-proxy.ts`](../src/nix-cache-proxy.ts) and [`src/workers/nix-cache-runtime.ts`](../src/workers/nix-cache-runtime.ts), and each service's dedicated route definition lives in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts), [`src/workers/context7-runtime.ts`](../src/workers/context7-runtime.ts), [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts), and [`src/workers/projektor-runtime.ts`](../src/workers/projektor-runtime.ts). Register all five secrets as described in [§6](#6-register-the-secrets-in-the-production-environment).
 
 ## 1. Create `CLOUDFLARE_BROWSER_RUN_TOKEN`
 
@@ -169,24 +170,43 @@ From a signed-in browser session, send `POST https://projektor-api.totto2727.dev
 
 Omit `workspaceId` only if the token must access multiple workspaces (in which case callers pass `X-Workspace-Slug`). Revoke tokens via `/settings/tokens`, `DELETE /api/workspaces/:slug/tokens/:tokenId`, or `DELETE /auth/tokens/:id` from a signed-in browser session.
 
-## 5. Register the secrets in the `production` environment
+## 5. Create `NIX_CACHE_SIGNING_KEY`
+
+`auth-proxy-nix-cache` signs uploaded `.narinfo` files server-side on `PUT /<32-char-nixbase32>.narinfo` using WebCrypto Ed25519 (`src/nix-cache-signing.ts`) before persisting them to the private `auth-proxy-nix-cache` R2 bucket. Clients never hold the signing key and do not need Basic auth or `netrc` credentials; Cloudflare Gateway + WARP enforces access to `nix-cache-api.totto2727.dev`.
+
+### Generating the secret key and deriving the public key
+
+Generate a fresh Nix Ed25519 signing key pair with the Nix CLI:
+
+```sh
+nix key generate-secret --key-name nix-cache-api.totto2727.dev-1 > nix-cache.sec
+nix key convert-secret-to-public < nix-cache.sec > nix-cache.pub
+```
+
+- Store the contents of `nix-cache.sec` (`nix-cache-api.totto2727.dev-1:<base64-64byte-keypair>`) in the `production` GitHub Environment secret `NIX_CACHE_SIGNING_KEY`, then delete the local `nix-cache.sec` file.
+- Add the contents of `nix-cache.pub` (`nix-cache-api.totto2727.dev-1:<base64-32byte-pubkey>`) to `extra-trusted-public-keys` in Nix client configuration.
+- Programmatically, `deriveNixPublicKey(secretKey)` in [`src/nix-cache-signing.ts`](../src/nix-cache-signing.ts) derives the identical `<key-name>:<base64-32byte-pubkey>` string from the 64-byte Nix keypair (verified against `nix key convert-secret-to-public` in [`src/nix-cache-proxy.test.ts`](../src/nix-cache-proxy.test.ts)).
+
+## 6. Register the secrets in the `production` environment
 
 Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/totto2727-org/auth-proxy/settings/environments](https://github.com/totto2727-org/auth-proxy/settings/environments) → **production**. Official guides: [Managing environments for deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [Creating secrets for an environment](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment).
 
-| Name                           | Kind               | Value                                                                         |
-| ------------------------------ | ------------------ | ----------------------------------------------------------------------------- |
-| `CLOUDFLARE_BROWSER_RUN_TOKEN` | Environment secret | Custom Cloudflare API token from [§1](#1-create-cloudflare_browser_run_token) |
-| `CONTEXT7_API_KEY`             | Environment secret | Read-only Context7 API key from [§2](#2-create-context7_api_key)              |
-| `MONID_API_KEY`                | Environment secret | Scoped Monid API key from [§3](#3-create-monid_api_key)                       |
-| `PROJEKTOR_API_TOKEN`          | Environment secret | Projektor workspace API token or PAT from [§4](#4-create-projektor_api_token) |
+| Name                           | Kind               | Value                                                                          |
+| ------------------------------ | ------------------ | ------------------------------------------------------------------------------ |
+| `CLOUDFLARE_BROWSER_RUN_TOKEN` | Environment secret | Custom Cloudflare API token from [§1](#1-create-cloudflare_browser_run_token)  |
+| `CONTEXT7_API_KEY`             | Environment secret | Read-only Context7 API key from [§2](#2-create-context7_api_key)               |
+| `MONID_API_KEY`                | Environment secret | Scoped Monid API key from [§3](#3-create-monid_api_key)                        |
+| `PROJEKTOR_API_TOKEN`          | Environment secret | Projektor workspace API token or PAT from [§4](#4-create-projektor_api_token)  |
+| `NIX_CACHE_SIGNING_KEY`        | Environment secret | Nix Ed25519 binary cache secret key from [§5](#5-create-nix_cache_signing_key) |
 
-You can register all four secrets with the GitHub CLI ([`gh secret set`](https://cli.github.com/manual/gh_secret_set)):
+You can register all five secrets with the GitHub CLI ([`gh secret set`](https://cli.github.com/manual/gh_secret_set)):
 
 ```sh
 gh secret set CLOUDFLARE_BROWSER_RUN_TOKEN --repo totto2727-org/auth-proxy --env production
 gh secret set CONTEXT7_API_KEY --repo totto2727-org/auth-proxy --env production
 gh secret set MONID_API_KEY --repo totto2727-org/auth-proxy --env production
 gh secret set PROJEKTOR_API_TOKEN --repo totto2727-org/auth-proxy --env production
+gh secret set NIX_CACHE_SIGNING_KEY --repo totto2727-org/auth-proxy --env production
 ```
 
 The GitHub credentials (`GH_*`) are documented in [docs/github-credentials.md](github-credentials.md), and the full `production` environment variable and secret list is in [README.md](../README.md#deployment-github-actions--alchemy). After you register all of them, run the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` with Alchemy.
