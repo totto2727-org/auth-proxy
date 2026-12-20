@@ -1,8 +1,14 @@
 export const httpStatusOk = 200
+export const httpStatusPartialContent = 206
 export const httpStatusMultipleChoices = 300
+export const httpStatusNotModified = 304
 export const httpStatusBadRequest = 400
 export const httpStatusForbidden = 403
+export const httpStatusNotFound = 404
 export const httpStatusMethodNotAllowed = 405
+export const httpStatusPreconditionFailed = 412
+export const httpStatusPayloadTooLarge = 413
+export const httpStatusRangeNotSatisfiable = 416
 export const httpStatusInternalServerError = 500
 export const httpStatusBadGateway = 502
 export const httpStatusServiceUnavailable = 503

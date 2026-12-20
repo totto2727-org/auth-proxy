@@ -118,12 +118,32 @@ const createProjektorProxyWorker = Effect.gen(function* () {
   })
 })
 
+const createNixCacheProxyWorker = Effect.gen(function* () {
+  const nixCacheSigningKey = yield* bindWorkerSecret('NIX_CACHE_SIGNING_KEY')
+  const nixCacheBucket = yield* Cloudflare.R2.Bucket('auth-proxy-nix-cache-bucket', {
+    name: 'auth-proxy-nix-cache',
+    publicAccess: false,
+  })
+
+  return yield* Cloudflare.Worker('auth-proxy-nix-cache', {
+    compatibility: workerCompatibility,
+    env: {
+      NIX_CACHE_BUCKET: nixCacheBucket,
+      NIX_CACHE_SIGNING_KEY: nixCacheSigningKey,
+    },
+    main: './src/workers/nix-cache.ts',
+    name: 'auth-proxy-nix-cache',
+    workersDev: disabledWorkersDev,
+  })
+})
+
 export type GitHubProxyEnv = Cloudflare.InferEnv<typeof createGitHubProxyWorker>
 export type FateDbProxyEnv = Cloudflare.InferEnv<typeof createFateDbProxyWorker>
 export type CloudflareBrowserProxyEnv = Cloudflare.InferEnv<typeof createCloudflareBrowserProxyWorker>
 export type Context7ProxyEnv = Cloudflare.InferEnv<typeof createContext7ProxyWorker>
 export type MonidProxyEnv = Cloudflare.InferEnv<typeof createMonidProxyWorker>
 export type ProjektorProxyEnv = Cloudflare.InferEnv<typeof createProjektorProxyWorker>
+export type NixCacheProxyEnv = Cloudflare.InferEnv<typeof createNixCacheProxyWorker>
 
 // oxlint-disable-next-line import/no-default-export -- Alchemy loads the Stack default export.
 export default Stack(
@@ -136,6 +156,7 @@ export default Stack(
     const context7Worker = yield* createContext7ProxyWorker
     const monidWorker = yield* createMonidProxyWorker
     const projektorWorker = yield* createProjektorProxyWorker
+    const nixCacheWorker = yield* createNixCacheProxyWorker
     return {
       cloudflareBrowser: {
         workerId: cloudflareBrowserWorker.workerId,
@@ -145,6 +166,7 @@ export default Stack(
       fatedb: { workerId: fatedbWorker.workerId, workerName: fatedbWorker.workerName },
       github: { workerId: githubWorker.workerId, workerName: githubWorker.workerName },
       monid: { workerId: monidWorker.workerId, workerName: monidWorker.workerName },
+      nixCache: { workerId: nixCacheWorker.workerId, workerName: nixCacheWorker.workerName },
       projektor: { workerId: projektorWorker.workerId, workerName: projektorWorker.workerName },
     }
   }),
