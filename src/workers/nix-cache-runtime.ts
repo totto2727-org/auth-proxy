@@ -8,6 +8,7 @@ import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
 import { makeNixCacheResponseCache, NixCacheBindings, noopNixCacheResponseCache } from '#src/nix-cache-bindings.ts'
 import type {
   CloudflareCacheAdapter,
+  CreateFixedLengthStream,
   NixCacheBucketClient,
   NixCacheResponseCacheShape,
 } from '#src/nix-cache-bindings.ts'
@@ -19,6 +20,7 @@ export interface NixCacheProxyRuntimeEnv {
   NIX_CACHE_BUCKET: NixCacheBucketClient
   NIX_CACHE_SIGNING_KEY: string
   cache?: CloudflareCacheAdapter | undefined
+  createFixedLengthStream?: CreateFixedLengthStream | undefined
   waitUntil?: ((promise: Promise<unknown>) => void) | undefined
 }
 
@@ -71,6 +73,7 @@ export const createNixCacheProxyRuntime = (): AuthProxyRuntime<NixCacheProxyRunt
   return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchNixCacheProxyRequest, staticAppLayer), (env) =>
     Context.make(NixCacheBindings, {
       bucket: env.NIX_CACHE_BUCKET,
+      createFixedLengthStream: env.createFixedLengthStream,
       responseCache: resolveResponseCache(env),
       signingKey: Redacted.make(env.NIX_CACHE_SIGNING_KEY),
     }),

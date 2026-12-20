@@ -23,6 +23,7 @@ import type { NixCacheObjectTarget } from './nix-cache-format.ts'
 import { dateAtLeast, dateBefore, httpDate, matchesEtag, parseRange } from './nix-cache-http.ts'
 import type { ByteRange } from './nix-cache-http.ts'
 import { parseNixSigningKey } from './nix-cache-signing.ts'
+import { extractStreamingNarBody, putNarWithFixedLength, readBoundedStreamBytes } from './nix-cache-upload.ts'
 import { errorResponse, resolveTargetUrl } from './proxy.ts'
 
 const bytesPerKilobyte = 1024
@@ -42,6 +43,7 @@ const narinfoTtlSeconds = narinfoTtlMinutes * secondsPerMinute
 const narTtlSeconds = daysPerYear * hoursPerDay * minutesPerHour * secondsPerMinute
 
 const minNonNegative = 0
+const zeroBytes = 0
 const rangeEndAdjustment = 1
 
 const decimalIntegerPattern = /^\d+$/u
@@ -360,22 +362,29 @@ const readMetadataBodyText = (
     return text
   })
 
-const extractStreamingNarBody = (
-  request: HttpServerRequest.HttpServerRequest,
-): Effect.Effect<ReadableStream | null, NixCacheProxyError> => {
-  // oxlint-disable-next-line rules/no-web-http -- Preserves zero-copy Cloudflare ReadableStream from the incoming Request for streaming R2 uploads.
-  if (request.source instanceof Request) {
-    return Effect.succeed(request.source.body)
-  }
-  return HttpServerRequest.toWeb(request).pipe(
-    Effect.map((webRequest) => webRequest.body),
-    Effect.mapError(() =>
-      makeNixCacheProxyError.HttpReply({
-        response: errorResponse(httpStatusBadRequest, 'Failed to stream NAR request body'),
-      }),
-    ),
-  )
-}
+const putNarBufferedFallback = (
+  bodyStream: ReadableStream<Uint8Array>,
+  target: NixCacheObjectTarget,
+): Effect.Effect<void, NixCacheProxyError, NixCacheBindings> =>
+  Effect.gen(function* () {
+    const { bucket } = yield* NixCacheBindings
+    const maybeBytes = yield* Effect.tryPromise({
+      catch: () =>
+        makeNixCacheProxyError.HttpReply({
+          response: errorResponse(httpStatusBadRequest, 'Failed to read NAR request body'),
+        }),
+      try: async () => readBoundedStreamBytes(bodyStream, maxNarUploadBytes),
+    })
+    yield* Option.isNone(maybeBytes)
+      ? failWithReply(httpStatusPayloadTooLarge, 'Request body exceeds maximum allowed size')
+      : Effect.tryPromise({
+          catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
+          try: async () =>
+            bucket.put(target.key, maybeBytes.value, {
+              httpMetadata: { contentType: contentTypeForTarget(target) },
+            }),
+        })
+  })
 
 const putOkResponse = (): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.empty({
@@ -407,25 +416,54 @@ const putCacheInfo = (
     return putOkResponse()
   })
 
+const putEmptyNar = (target: NixCacheObjectTarget): Effect.Effect<void, NixCacheProxyError, NixCacheBindings> =>
+  Effect.gen(function* () {
+    const { bucket } = yield* NixCacheBindings
+    yield* Effect.tryPromise({
+      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
+      try: async () =>
+        bucket.put(target.key, new Uint8Array(zeroBytes), {
+          httpMetadata: { contentType: contentTypeForTarget(target) },
+        }),
+    })
+  })
+
 const putNar = (
   request: HttpServerRequest.HttpServerRequest,
   target: NixCacheObjectTarget,
   cacheKey: string,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, NixCacheProxyError, NixCacheBindings> =>
   Effect.gen(function* () {
-    yield* parseOptionalContentLength(request.headers['content-length'], maxNarUploadBytes)
-    const bodyStream = yield* extractStreamingNarBody(request)
-    if (Predicate.isNullish(bodyStream)) {
-      return errorResponse(httpStatusBadRequest, 'NAR upload requires a request body')
+    const contentLength = yield* parseOptionalContentLength(request.headers['content-length'], maxNarUploadBytes)
+    const bodyStream = yield* extractStreamingNarBody(request, () =>
+      makeNixCacheProxyError.HttpReply({
+        response: errorResponse(httpStatusBadRequest, 'Failed to stream NAR request body'),
+      }),
+    )
+    const { bucket, createFixedLengthStream, responseCache } = yield* NixCacheBindings
+    if (Option.isSome(contentLength) && contentLength.value === zeroBytes) {
+      yield* putEmptyNar(target)
+    } else if (Predicate.isNullish(bodyStream)) {
+      if (Option.isSome(contentLength)) {
+        return errorResponse(httpStatusBadRequest, 'NAR upload requires a request body')
+      }
+      yield* putEmptyNar(target)
+    } else if (Option.isSome(contentLength) && Predicate.isNotNullish(createFixedLengthStream)) {
+      yield* Effect.tryPromise({
+        catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
+        try: async () =>
+          putNarWithFixedLength({
+            bodyStream,
+            bucket,
+            contentLength: contentLength.value,
+            contentType: contentTypeForTarget(target),
+            createFixedLengthStream,
+            key: target.key,
+          }),
+      })
+    } else {
+      yield* putNarBufferedFallback(bodyStream, target)
     }
-    const { bucket, responseCache } = yield* NixCacheBindings
-    yield* Effect.tryPromise({
-      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
-      try: async () =>
-        bucket.put(target.key, bodyStream, {
-          httpMetadata: { contentType: contentTypeForTarget(target) },
-        }),
-    })
     yield* responseCache.delete(cacheKey)
     return putOkResponse()
   })
@@ -508,6 +546,9 @@ const handleRead = (
     })
   })
 
+const describeR2StorageFailure = (operation: string, cause: unknown): Record<string, string> =>
+  Predicate.isError(cause) ? { causeMessage: cause.message, causeName: cause.name, operation } : { operation }
+
 const handleNixCacheRequest = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest
   if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'PUT') {
@@ -533,9 +574,9 @@ const handleNixCacheRequest = Effect.gen(function* () {
 }).pipe(
   Effect.catchTags({
     HttpReply: ({ response }) => Effect.succeed(response),
-    R2StorageFailure: ({ operation }) =>
+    R2StorageFailure: ({ cause, operation }) =>
       Effect.logError('nix-cache.r2.failed').pipe(
-        Effect.annotateLogs({ operation }),
+        Effect.annotateLogs(describeR2StorageFailure(operation, cause)),
         Effect.as(errorResponse(httpStatusBadGateway, 'Nix cache storage error')),
       ),
   }),
