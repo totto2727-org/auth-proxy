@@ -24,13 +24,20 @@ export interface NixCachePutOptions {
   httpMetadata?: { contentType?: string | undefined } | undefined
 }
 
+export interface FixedLengthByteStream {
+  readable: ReadableStream<Uint8Array>
+  writable: WritableStream<Uint8Array>
+}
+
+export type CreateFixedLengthStream = (expectedLength: number) => FixedLengthByteStream
+
 export interface NixCacheBucketClient {
   head: (key: string) => Promise<NixCacheObjectMetadata | undefined>
   get: (
     key: string,
     options?: NixCacheGetOptions,
   ) => Promise<NixCacheObjectWithBody | NixCacheObjectMetadata | undefined>
-  put: (key: string, value: ReadableStream | string, options?: NixCachePutOptions) => Promise<unknown>
+  put: (key: string, value: ReadableStream | Uint8Array | string, options?: NixCachePutOptions) => Promise<unknown>
 }
 
 export interface NixCacheResponseCacheShape {
@@ -50,6 +57,7 @@ export interface CloudflareCacheAdapter {
 
 export interface NixCacheBindingsShape {
   bucket: NixCacheBucketClient
+  createFixedLengthStream?: CreateFixedLengthStream | undefined
   responseCache: NixCacheResponseCacheShape
   signingKey: Redacted.Redacted
 }

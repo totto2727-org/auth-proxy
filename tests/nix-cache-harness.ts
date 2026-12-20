@@ -1,11 +1,13 @@
 import { NodeServices } from '@effect/platform-node'
-import { Array, DateTime, Effect, FileSystem, Layer, Option, Path, Predicate, Stream, String } from 'effect'
+import { Array, Data, DateTime, Effect, FileSystem, Layer, Option, Path, Predicate, Stream, String } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
 import { Base64 } from 'effect/encoding'
 import { ChildProcess, ChildProcessSpawner } from 'effect/process'
 
 import type {
   CloudflareCacheAdapter,
+  CreateFixedLengthStream,
+  FixedLengthByteStream,
   NixCacheBucketClient,
   NixCacheObjectMetadata,
   NixCacheObjectWithBody,
@@ -69,6 +71,62 @@ const toReadableStream = (bytes: Uint8Array): ReadableStream =>
     },
   })
 
+class MockR2StreamError extends Data.TaggedError('MockR2StreamError')<{
+  message: string
+}> {}
+
+export interface MockNixCacheBucketOptions {
+  requireKnownLengthStream?: boolean | undefined
+}
+
+const knownLengthStreams = new WeakSet<ReadableStream>()
+
+export interface MockFixedLengthStreamTracker {
+  createFixedLengthStream: CreateFixedLengthStream
+  createdLengths: () => number[]
+}
+
+export const makeMockFixedLengthStreamTracker = (): MockFixedLengthStreamTracker => {
+  const lengths: number[] = []
+  const createFixedLengthStream: CreateFixedLengthStream = (expectedLength) => {
+    lengths.push(expectedLength)
+    const state = { written: 0 }
+    const transform = new TransformStream<Uint8Array, Uint8Array>({
+      flush(controller) {
+        if (state.written !== expectedLength) {
+          controller.error(
+            new MockR2StreamError({
+              message: `FixedLengthStream expected ${expectedLength} bytes, got ${state.written}`,
+            }),
+          )
+        }
+      },
+      transform(chunk, controller) {
+        state.written += chunk.byteLength
+        if (state.written > expectedLength) {
+          controller.error(
+            new MockR2StreamError({
+              message: `FixedLengthStream expected ${expectedLength} bytes, exceeded with ${state.written}`,
+            }),
+          )
+          return
+        }
+        controller.enqueue(chunk)
+      },
+    })
+    knownLengthStreams.add(transform.readable)
+    const streamPair: FixedLengthByteStream = {
+      readable: transform.readable,
+      writable: transform.writable,
+    }
+    return streamPair
+  }
+  return {
+    createFixedLengthStream,
+    createdLengths: () => [...lengths],
+  }
+}
+
 export interface MockNixCacheBucket {
   bucket: NixCacheBucketClient
   getCount: () => number
@@ -77,7 +135,26 @@ export interface MockNixCacheBucket {
   rawBytes: (key: string) => Uint8Array | undefined
 }
 
-export const makeMockNixCacheBucket = (): MockNixCacheBucket => {
+const decodePutPayload = async (
+  value: ReadableStream | Uint8Array | string,
+  requireKnownLengthStream: boolean,
+): Promise<Uint8Array> => {
+  if (Predicate.isString(value)) {
+    return textEncoder.encode(value)
+  }
+  if (value instanceof Uint8Array) {
+    return value
+  }
+  if (requireKnownLengthStream && !knownLengthStreams.has(value)) {
+    throw new MockR2StreamError({
+      message: 'Provided readable stream must have a known length (request/response body or via FixedLengthStream)',
+    })
+  }
+  return readStreamBytes(value)
+}
+
+export const makeMockNixCacheBucket = (bucketOptions?: MockNixCacheBucketOptions): MockNixCacheBucket => {
+  const requireKnownLengthStream = bucketOptions?.requireKnownLengthStream ?? false
   const store = new Map<string, StoredBucketEntry>()
   const counters = { get: 0, head: 0, put: 0, version: initialVersion }
 
@@ -117,7 +194,7 @@ export const makeMockNixCacheBucket = (): MockNixCacheBucket => {
     },
     put: async (key, value) => {
       counters.put += versionStep
-      const bytes = Predicate.isString(value) ? textEncoder.encode(value) : await readStreamBytes(value)
+      const bytes = await decodePutPayload(value, requireKnownLengthStream)
       const { version } = counters
       counters.version += versionStep
       const uploaded = DateTime.nowUnsafe()
@@ -227,7 +304,9 @@ export const verifyNarinfoWithNixCli = ({
       yield* fs.makeDirectory(path.join(tempDir, 'nar'), { recursive: true })
       yield* fs.writeFileString(path.join(tempDir, 'nix-cache-info'), cacheInfo)
       yield* fs.writeFileString(path.join(tempDir, `${storeHash}.narinfo`), narinfoBody)
-      const command = ChildProcess.make('nix', [
+      const pathInfoCmd = ChildProcess.make('nix', ['path-info', '--store', `file://${tempDir}`, '--json', storePath])
+      const pathInfoExit = yield* spawner.exitCode(pathInfoCmd)
+      const verifyCmd = ChildProcess.make('nix', [
         'store',
         'verify',
         '--no-contents',
@@ -239,8 +318,8 @@ export const verifyNarinfoWithNixCli = ({
         '1',
         storePath,
       ])
-      const exitCode = yield* spawner.exitCode(command)
-      return exitCode === zeroExitCode
+      const verifyExit = yield* spawner.exitCode(verifyCmd)
+      return pathInfoExit === zeroExitCode && verifyExit === zeroExitCode
     }),
   ).pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Test harness provides NodeServices for real nix CLI verification.

@@ -64,7 +64,7 @@ interface PutToR2Input {
   bucket: RawR2Bucket
   key: string
   options: NixCachePutOptions | undefined
-  value: ReadableStream | string
+  value: ReadableStream | Uint8Array | string
 }
 
 const putToR2 = async ({ bucket, key, options, value }: PutToR2Input): Promise<unknown> => {
@@ -105,6 +105,7 @@ const toRuntimeEnv = (env: NixCacheProxyEnv, ctx: Pick<ExecutionContext, 'waitUn
     NIX_CACHE_BUCKET: adaptR2Bucket(env.NIX_CACHE_BUCKET),
     NIX_CACHE_SIGNING_KEY: env.NIX_CACHE_SIGNING_KEY,
     cache: workerCache,
+    createFixedLengthStream: (expectedLength) => new FixedLengthStream(expectedLength),
     waitUntil: (promise) => {
       ctx.waitUntil(promise)
     },

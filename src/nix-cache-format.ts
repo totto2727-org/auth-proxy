@@ -239,9 +239,7 @@ export const parseAndSignNarinfo = ({
       parsedLines,
       ([key, value]) => !(key === 'Sig' && String.startsWith(sigKeyPrefix)(value)),
     )
-    const outputLines = [
-      ...Array.map(preservedLines, ([key, value]) => (String.isEmpty(value) ? `${key}:` : `${key}: ${value}`)),
-      `Sig: ${signature}`,
-    ]
+    // Nix's NarInfo parser requires ": " on every field line, including empty `References: `.
+    const outputLines = [...Array.map(preservedLines, ([key, value]) => `${key}: ${value}`), `Sig: ${signature}`]
     return `${outputLines.join('\n')}\n`
   })
