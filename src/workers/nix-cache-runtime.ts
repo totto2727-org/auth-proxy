@@ -1,10 +1,22 @@
-import { Context, Effect, Layer, Predicate, Redacted } from 'effect'
+import { Context, Effect, Layer, Predicate, Redacted, String } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import { HttpEffect, HttpRouter } from 'effect/http'
+import { FetchHttpClient, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
 
-import { GatewayAuthDeny } from '#src/gateway-auth.ts'
-import { createGatewayRuntime } from '#src/gateway-middleware.ts'
+import {
+  NixCacheFetchAuth,
+  nixCacheFetchAuthDeny,
+  NixCacheFetchAuthLive,
+  requireNixCacheFetchAuthMiddleware,
+} from '#src/access-jwt.ts'
+import {
+  GatewayAuth,
+  GatewayAuthDeny,
+  makeGatewayAuthFromContext,
+  requireGatewayAuthMiddleware,
+} from '#src/gateway-auth.ts'
 import type { AuthProxyRuntime } from '#src/gateway-middleware.ts'
+import { httpStatusOk } from '#src/http-status.ts'
+import { makeNixCacheAccessConfig, NixCacheAccessConfig } from '#src/nix-cache-access-config.ts'
 import { makeNixCacheResponseCache, NixCacheBindings, noopNixCacheResponseCache } from '#src/nix-cache-bindings.ts'
 import type {
   CloudflareCacheAdapter,
@@ -13,10 +25,16 @@ import type {
   NixCacheResponseCacheShape,
 } from '#src/nix-cache-bindings.ts'
 import { nixCacheRoutes } from '#src/nix-cache-proxy.ts'
-import { authProxyRouterConfig, dispatchWithRouter, makeHostProxyRouter } from '#src/router.ts'
+import { catchProxyRouteErrorsMiddleware } from '#src/proxy.ts'
+import { authProxyRouterConfig, dispatchWithRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
 
+export const nixCacheGatewayHost = 'nix-cache-api.totto2727.dev'
+export const nixCacheDirectFetchHost = 'nix-cache-ci.totto2727.dev'
+
 export interface NixCacheProxyRuntimeEnv {
+  CF_ACCESS_AUD?: string | undefined
+  CF_ACCESS_TEAM_DOMAIN?: string | undefined
   NIX_CACHE_BUCKET: NixCacheBucketClient
   NIX_CACHE_SIGNING_KEY: string
   cache?: CloudflareCacheAdapter | undefined
@@ -24,21 +42,56 @@ export interface NixCacheProxyRuntimeEnv {
   waitUntil?: ((promise: Promise<unknown>) => void) | undefined
 }
 
-type NixCacheRequestServices = NixCacheBindings | Signature.Signature
+export type NixCacheRequestServices = NixCacheAccessConfig | NixCacheBindings | NixCacheFetchAuth | Signature.Signature
 
 export class NixCacheProxyRouter extends Context.Service<
   NixCacheProxyRouter,
   HostProxyRouterShape<NixCacheRequestServices>
 >()('auth-proxy/NixCacheProxyRouter') {}
 
+const workerDirectRoutes = [
+  HttpRouter.route(
+    'GET',
+    '/_health',
+    HttpServerResponse.text('ok', {
+      headers: { 'cache-control': 'no-store' },
+      status: httpStatusOk,
+    }),
+  ),
+]
+
 export const NixCacheProxyRouterLive: Layer.Layer<NixCacheProxyRouter> = Layer.effect(
   NixCacheProxyRouter,
   Effect.gen(function* () {
     const nixCacheHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(nixCacheRoutes))
+    const workerDirectHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(workerDirectRoutes))
 
-    return yield* makeHostProxyRouter<NixCacheRequestServices>({
-      'nix-cache-api.totto2727.dev': nixCacheHandler,
-    })
+    return {
+      dispatch: (targetUrl) => {
+        const hostname = String.toLowerCase(targetUrl.hostname)
+        if (hostname === nixCacheGatewayHost) {
+          return nixCacheHandler.pipe(
+            requireGatewayAuthMiddleware(targetUrl.hostname),
+            catchProxyRouteErrorsMiddleware(
+              (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
+              targetUrl,
+            ),
+          )
+        }
+        if (hostname === nixCacheDirectFetchHost) {
+          return nixCacheHandler.pipe(
+            requireNixCacheFetchAuthMiddleware(),
+            catchProxyRouteErrorsMiddleware(
+              (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
+              targetUrl,
+            ),
+          )
+        }
+        return workerDirectHandler.pipe(
+          catchProxyRouteErrorsMiddleware((_request, url) => `No proxy policy matched host ${url.hostname}`, targetUrl),
+        )
+      },
+    }
   }),
 )
 
@@ -58,10 +111,32 @@ const resolveResponseCache = (env: NixCacheProxyRuntimeEnv): NixCacheResponseCac
   })
 }
 
+export const buildNixCacheEnvContext = (
+  env: NixCacheProxyRuntimeEnv,
+): Context.Context<NixCacheAccessConfig | NixCacheBindings> =>
+  Context.make(NixCacheBindings, {
+    bucket: env.NIX_CACHE_BUCKET,
+    createFixedLengthStream: env.createFixedLengthStream,
+    responseCache: resolveResponseCache(env),
+    signingKey: Redacted.make(env.NIX_CACHE_SIGNING_KEY),
+  }).pipe(
+    Context.add(
+      NixCacheAccessConfig,
+      makeNixCacheAccessConfig({
+        CF_ACCESS_AUD: env.CF_ACCESS_AUD,
+        CF_ACCESS_TEAM_DOMAIN: env.CF_ACCESS_TEAM_DOMAIN,
+      }),
+    ),
+  )
+
 export const createNixCacheProxyRuntime = (): AuthProxyRuntime<NixCacheProxyRuntimeEnv> => {
   const staticAppLayer = NixCacheProxyRouterLive.pipe(
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root defaults GatewayAuth to deny for direct fetch.
     Layer.provideMerge(GatewayAuthDeny),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root wires Cloudflare Access JWT auth for direct fetch.
+    Layer.provideMerge(NixCacheFetchAuthLive),
+    // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides FetchHttpClient for Cloudflare Access JWKS fetches.
+    Layer.provideMerge(FetchHttpClient.layer),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto Signature for Ed25519 narinfo signing.
     Layer.provideMerge(Signature.layerWebCrypto),
     // oxlint-disable-next-line rules/no-effect-provide -- Composition root provides WebCrypto SecureRandom required by Signature.layerWebCrypto.
@@ -70,12 +145,21 @@ export const createNixCacheProxyRuntime = (): AuthProxyRuntime<NixCacheProxyRunt
     Layer.provideMerge(Layer.succeed(HttpRouter.RouterConfig, authProxyRouterConfig)),
   )
 
-  return createGatewayRuntime(HttpEffect.toWebHandlerLayer(dispatchNixCacheProxyRequest, staticAppLayer), (env) =>
-    Context.make(NixCacheBindings, {
-      bucket: env.NIX_CACHE_BUCKET,
-      createFixedLengthStream: env.createFixedLengthStream,
-      responseCache: resolveResponseCache(env),
-      signingKey: Redacted.make(env.NIX_CACHE_SIGNING_KEY),
-    }),
-  )
+  const webHandler = HttpEffect.toWebHandlerLayer(dispatchNixCacheProxyRequest, staticAppLayer)
+
+  return {
+    dispose: webHandler.dispose,
+    handleFetch: async (request, env) => {
+      const response = await webHandler.handler(request, buildNixCacheEnvContext(env))
+      return response
+    },
+    handleGateway: async ({ context, env, request }) => {
+      const requestContext = buildNixCacheEnvContext(env).pipe(
+        Context.add(GatewayAuth, makeGatewayAuthFromContext(context)),
+        Context.add(NixCacheFetchAuth, nixCacheFetchAuthDeny),
+      )
+      const response = await webHandler.handler(request, requestContext)
+      return response
+    },
+  }
 }
