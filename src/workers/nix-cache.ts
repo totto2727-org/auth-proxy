@@ -102,6 +102,8 @@ const toRuntimeEnv = (env: NixCacheProxyEnv, ctx: Pick<ExecutionContext, 'waitUn
     },
   }
   return {
+    CF_ACCESS_AUD: env.CF_ACCESS_AUD,
+    CF_ACCESS_TEAM_DOMAIN: env.CF_ACCESS_TEAM_DOMAIN,
     NIX_CACHE_BUCKET: adaptR2Bucket(env.NIX_CACHE_BUCKET),
     NIX_CACHE_SIGNING_KEY: env.NIX_CACHE_SIGNING_KEY,
     cache: workerCache,
