@@ -1,6 +1,6 @@
 # Service API Credentials Setup
 
-This guide explains the required permissions, excluded permissions, and issuance steps for the service secrets bound to the dedicated `auth-proxy-*` Workers (`auth-proxy-cloudflare-browser`, `auth-proxy-context7`, `auth-proxy-monid`, `auth-proxy-projektor`, and `auth-proxy-nix-cache`).
+This guide explains the required permissions, excluded permissions, and issuance steps for the service secrets bound to the dedicated `auth-proxy-*` Workers (`auth-proxy-cloudflare-browser`, `auth-proxy-context7`, `auth-proxy-monid`, `auth-proxy-projektor`, `auth-proxy-nix-cache`, and `auth-proxy-git-sign`).
 
 | Name                           | Kind   | Target hosts / paths                                                                              | Required permissions / scope                                                                                                        | How to get the value                                                                |
 | ------------------------------ | ------ | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -9,8 +9,9 @@ This guide explains the required permissions, excluded permissions, and issuance
 | `MONID_API_KEY`                | Secret | `api.monid.ai`                                                                                    | `Runs` (`create`, `get`, `list`, `update`), `Resources` (`read`, `create`, `update`, `delete`), `Wallet` (`read`), `Usage` (`read`) | [§3. Create `MONID_API_KEY`](#3-create-monid_api_key)                               |
 | `PROJEKTOR_API_TOKEN`          | Secret | `projektor-api.totto2727.dev`                                                                     | Workspace-scoped token with `["read", "write"]` (or `["read"]` for read-only); bounded by the issuing user's workspace role         | [§4. Create `PROJEKTOR_API_TOKEN`](#4-create-projektor_api_token)                   |
 | `NIX_CACHE_SIGNING_KEY`        | Secret | `nix-cache-api.totto2727.dev` (`/nix-cache-info`, `/*.narinfo`, `/nar/*`)                         | Dedicated Nix Ed25519 secret keypair (`<key-name>:<base64-64byte-keypair>`) used only for Worker-side `.narinfo` signing            | [§5. Create `NIX_CACHE_SIGNING_KEY`](#5-create-nix_cache_signing_key)               |
+| `GIT_SIGN_PRIVATE_KEY`         | Secret | `git-sign-api.totto2727.dev` (`POST /sign`, `GET /public-key`)                                    | Dedicated unencrypted OpenSSH or PKCS#8 Ed25519 private key registered as a GitHub Signing Key on `totto2727-ai`                    | [§6. Create `GIT_SIGN_PRIVATE_KEY`](#6-create-git_sign_private_key)                 |
 
-The shared Bearer-token injector is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts), the Nix binary cache Worker lives in [`src/nix-cache-proxy.ts`](../src/nix-cache-proxy.ts) and [`src/workers/nix-cache-runtime.ts`](../src/workers/nix-cache-runtime.ts), and each service's dedicated route definition lives in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts), [`src/workers/context7-runtime.ts`](../src/workers/context7-runtime.ts), [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts), and [`src/workers/projektor-runtime.ts`](../src/workers/projektor-runtime.ts). Register all five secrets as described in [§6](#6-register-the-secrets-in-the-production-environment).
+The shared Bearer-token injector is in [`src/api-token-proxy.ts`](../src/api-token-proxy.ts), the Nix binary cache Worker lives in [`src/nix-cache-proxy.ts`](../src/nix-cache-proxy.ts) and [`src/workers/nix-cache-runtime.ts`](../src/workers/nix-cache-runtime.ts), the Git signing Worker lives in [`src/git-sign-proxy.ts`](../src/git-sign-proxy.ts) and [`src/workers/git-sign-runtime.ts`](../src/workers/git-sign-runtime.ts), and each service's dedicated route definition lives in [`src/workers/cloudflare-browser-runtime.ts`](../src/workers/cloudflare-browser-runtime.ts), [`src/workers/context7-runtime.ts`](../src/workers/context7-runtime.ts), [`src/workers/monid-runtime.ts`](../src/workers/monid-runtime.ts), and [`src/workers/projektor-runtime.ts`](../src/workers/projektor-runtime.ts). Register all six secrets as described in [§7](#7-register-the-secrets-in-the-production-environment).
 
 ## 1. Create `CLOUDFLARE_BROWSER_RUN_TOKEN`
 
@@ -187,7 +188,24 @@ nix key convert-secret-to-public < nix-cache.sec > nix-cache.pub
 - Add the contents of `nix-cache.pub` (`nix-cache-api.totto2727.dev-1:<base64-32byte-pubkey>`) to `extra-trusted-public-keys` in Nix client configuration.
 - Programmatically, `deriveNixPublicKey(secretKey)` in [`src/nix-cache-signing.ts`](../src/nix-cache-signing.ts) derives the identical `<key-name>:<base64-32byte-pubkey>` string from the 64-byte Nix keypair (verified against `nix key convert-secret-to-public` in [`src/nix-cache-proxy.test.ts`](../src/nix-cache-proxy.test.ts)).
 
-## 6. Register the secrets in the `production` environment
+## 6. Create `GIT_SIGN_PRIVATE_KEY`
+
+`auth-proxy-git-sign` signs validated Git commit and annotated tag payloads with OpenSSH `SSHSIG` v1 (SHA-512 + Ed25519) behind Cloudflare Gateway + WARP on `git-sign-api.totto2727.dev`. It rejects non-`git` `X-Git-Sign-Namespace` headers (`400`), payloads larger than `1 MiB` (`413`), commits that already contain a `gpgsig` header (`400`), non-Git payloads (`400`), and committer/tagger emails outside `GIT_SIGN_ALLOWED_EMAILS` (`403`, defaulting to `2000.0727.hayato+ai@gmail.com`).
+
+### Generating the Ed25519 key pair
+
+Generate a dedicated unencrypted Ed25519 key pair with `ssh-keygen`:
+
+```sh
+ssh-keygen -t ed25519 -N "" -C "auth-proxy-git-sign" -f git-sign-ed25519
+```
+
+- Upload the contents of `git-sign-ed25519` to the `production` GitHub Environment secret `GIT_SIGN_PRIVATE_KEY` (unencrypted OpenSSH and PKCS#8 Ed25519 PEM formats are both accepted), then delete the local `git-sign-ed25519` private key file.
+- Register the contents of `git-sign-ed25519.pub` on the `totto2727-ai` GitHub account under **Settings → SSH and GPG keys → New SSH key** with **Key type** set to **Signing Key** (do not register it as an Authentication Key).
+- `GET https://git-sign-api.totto2727.dev/public-key` (behind Gateway + WARP) returns the identical OpenSSH public key line (`ssh-ed25519 <base64> auth-proxy-git-sign`).
+- Optionally set `GIT_SIGN_ALLOWED_EMAILS` as a comma-separated `production` environment variable to override the default `2000.0727.hayato+ai@gmail.com`.
+
+## 7. Register the secrets in the `production` environment
 
 Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/totto2727-org/auth-proxy/settings/environments](https://github.com/totto2727-org/auth-proxy/settings/environments) → **production**. Official guides: [Managing environments for deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [Creating secrets for an environment](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#creating-secrets-for-an-environment).
 
@@ -198,8 +216,9 @@ Open the `production` environment of `totto2727-org/auth-proxy`: [github.com/tot
 | `MONID_API_KEY`                | Environment secret | Scoped Monid API key from [§3](#3-create-monid_api_key)                        |
 | `PROJEKTOR_API_TOKEN`          | Environment secret | Projektor workspace API token or PAT from [§4](#4-create-projektor_api_token)  |
 | `NIX_CACHE_SIGNING_KEY`        | Environment secret | Nix Ed25519 binary cache secret key from [§5](#5-create-nix_cache_signing_key) |
+| `GIT_SIGN_PRIVATE_KEY`         | Environment secret | Ed25519 private key from [§6](#6-create-git_sign_private_key)                  |
 
-You can register all five secrets with the GitHub CLI ([`gh secret set`](https://cli.github.com/manual/gh_secret_set)):
+You can register all six secrets with the GitHub CLI ([`gh secret set`](https://cli.github.com/manual/gh_secret_set)):
 
 ```sh
 gh secret set CLOUDFLARE_BROWSER_RUN_TOKEN --repo totto2727-org/auth-proxy --env production
@@ -207,6 +226,7 @@ gh secret set CONTEXT7_API_KEY --repo totto2727-org/auth-proxy --env production
 gh secret set MONID_API_KEY --repo totto2727-org/auth-proxy --env production
 gh secret set PROJEKTOR_API_TOKEN --repo totto2727-org/auth-proxy --env production
 gh secret set NIX_CACHE_SIGNING_KEY --repo totto2727-org/auth-proxy --env production
+gh secret set GIT_SIGN_PRIVATE_KEY --repo totto2727-org/auth-proxy --env production < git-sign-ed25519
 ```
 
 The GitHub credentials (`GH_*`) are documented in [docs/github-credentials.md](github-credentials.md), and the full `production` environment variable and secret list is in [README.md](../README.md#deployment-github-actions--alchemy). After you register all of them, run the **Deploy production** workflow (or push to `main`) to deploy `auth-proxy` with Alchemy.

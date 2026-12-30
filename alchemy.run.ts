@@ -1,6 +1,6 @@
 import * as Cloudflare from '@alchemy.run/cloudflare'
 import { ALCHEMY_DEV, localState, Stack } from 'alchemy'
-import { Config, Effect, Layer } from 'effect'
+import { Config, Effect, Layer, String } from 'effect'
 import type { Redacted } from 'effect'
 
 // Alchemy binds Redacted<string> values in Worker env as Cloudflare Worker secret_text bindings.
@@ -145,6 +145,29 @@ const createNixCacheProxyWorker = Effect.gen(function* () {
   })
 })
 
+const defaultGitSignAllowedEmails = '2000.0727.hayato+ai@gmail.com'
+
+const createGitSignProxyWorker = Effect.gen(function* () {
+  const gitSignPrivateKey = yield* bindWorkerSecret('GIT_SIGN_PRIVATE_KEY')
+  const rawAllowedEmails = yield* Config.String('GIT_SIGN_ALLOWED_EMAILS').pipe(
+    Config.withDefault(defaultGitSignAllowedEmails),
+  )
+  const gitSignAllowedEmails = String.isEmpty(String.trim(rawAllowedEmails))
+    ? defaultGitSignAllowedEmails
+    : String.trim(rawAllowedEmails)
+
+  return yield* Cloudflare.Worker('auth-proxy-git-sign', {
+    compatibility: workerCompatibility,
+    env: {
+      GIT_SIGN_ALLOWED_EMAILS: gitSignAllowedEmails,
+      GIT_SIGN_PRIVATE_KEY: gitSignPrivateKey,
+    },
+    main: './src/workers/git-sign.ts',
+    name: 'auth-proxy-git-sign',
+    workersDev: disabledWorkersDev,
+  })
+})
+
 export type GitHubProxyEnv = Cloudflare.InferEnv<typeof createGitHubProxyWorker>
 export type FateDbProxyEnv = Cloudflare.InferEnv<typeof createFateDbProxyWorker>
 export type CloudflareBrowserProxyEnv = Cloudflare.InferEnv<typeof createCloudflareBrowserProxyWorker>
@@ -152,6 +175,7 @@ export type Context7ProxyEnv = Cloudflare.InferEnv<typeof createContext7ProxyWor
 export type MonidProxyEnv = Cloudflare.InferEnv<typeof createMonidProxyWorker>
 export type ProjektorProxyEnv = Cloudflare.InferEnv<typeof createProjektorProxyWorker>
 export type NixCacheProxyEnv = Cloudflare.InferEnv<typeof createNixCacheProxyWorker>
+export type GitSignProxyEnv = Cloudflare.InferEnv<typeof createGitSignProxyWorker>
 
 // oxlint-disable-next-line import/no-default-export -- Alchemy loads the Stack default export.
 export default Stack(
@@ -165,6 +189,7 @@ export default Stack(
     const monidWorker = yield* createMonidProxyWorker
     const projektorWorker = yield* createProjektorProxyWorker
     const nixCacheWorker = yield* createNixCacheProxyWorker
+    const gitSignWorker = yield* createGitSignProxyWorker
     return {
       cloudflareBrowser: {
         workerId: cloudflareBrowserWorker.workerId,
@@ -172,6 +197,7 @@ export default Stack(
       },
       context7: { workerId: context7Worker.workerId, workerName: context7Worker.workerName },
       fatedb: { workerId: fatedbWorker.workerId, workerName: fatedbWorker.workerName },
+      gitSign: { workerId: gitSignWorker.workerId, workerName: gitSignWorker.workerName },
       github: { workerId: githubWorker.workerId, workerName: githubWorker.workerName },
       monid: { workerId: monidWorker.workerId, workerName: monidWorker.workerName },
       nixCache: { workerId: nixCacheWorker.workerId, workerName: nixCacheWorker.workerName },
