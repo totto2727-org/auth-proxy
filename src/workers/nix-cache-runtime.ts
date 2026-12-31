@@ -1,6 +1,13 @@
 import { Context, Effect, Layer, Predicate, Redacted, String } from 'effect'
 import { SecureRandom, Signature } from 'effect/crypto'
-import { FetchHttpClient, HttpEffect, HttpRouter, HttpServerResponse } from 'effect/http'
+import {
+  FetchHttpClient,
+  HttpEffect,
+  HttpMiddleware,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from 'effect/http'
 
 import {
   NixCacheFetchAuth,
@@ -24,16 +31,19 @@ import type {
   NixCacheBucketClient,
   NixCacheResponseCacheShape,
 } from '#src/nix-cache-bindings.ts'
-import { nixCacheRoutes } from '#src/nix-cache-proxy.ts'
-import { catchProxyRouteErrorsMiddleware } from '#src/proxy.ts'
+import { nixCacheReadOnlyRoutes, nixCacheRoutes } from '#src/nix-cache-proxy.ts'
+import { catchProxyRouteErrorsMiddleware, makeDomainProxyError } from '#src/proxy.ts'
+import type { DomainProxyError } from '#src/proxy.ts'
 import { authProxyRouterConfig, dispatchWithRouter } from '#src/router.ts'
 import type { HostProxyRouterShape } from '#src/router.ts'
 
 export const nixCacheGatewayHost = 'nix-cache-api.totto2727.dev'
 export const nixCacheDirectFetchHost = 'nix-cache-ci.totto2727.dev'
+export const nixCacheDirectFetchReadHost = 'nix-cache-ci-read.totto2727.dev'
 
 export interface NixCacheProxyRuntimeEnv {
   CF_ACCESS_AUD?: string | undefined
+  CF_ACCESS_READ_AUD?: string | undefined
   CF_ACCESS_TEAM_DOMAIN?: string | undefined
   NIX_CACHE_BUCKET: NixCacheBucketClient
   NIX_CACHE_SIGNING_KEY: string
@@ -60,10 +70,32 @@ const workerDirectRoutes = [
   ),
 ]
 
+const requireNixCacheReadOnlyMethodMiddleware = (): (<E, R>(
+  app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R | HttpServerRequest.HttpServerRequest>,
+) => Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  E | DomainProxyError,
+  R | HttpServerRequest.HttpServerRequest
+>) =>
+  HttpMiddleware.make((app) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return yield* Effect.fail(
+          makeDomainProxyError.ProxyForbidden({
+            reason: 'Read-only cache host allows only GET and HEAD methods',
+          }),
+        )
+      }
+      return yield* app
+    }),
+  )
+
 export const NixCacheProxyRouterLive: Layer.Layer<NixCacheProxyRouter> = Layer.effect(
   NixCacheProxyRouter,
   Effect.gen(function* () {
     const nixCacheHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(nixCacheRoutes))
+    const nixCacheReadOnlyHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(nixCacheReadOnlyRoutes))
     const workerDirectHandler = yield* HttpRouter.toHttpEffect(HttpRouter.addAll(workerDirectRoutes))
 
     return {
@@ -80,7 +112,17 @@ export const NixCacheProxyRouterLive: Layer.Layer<NixCacheProxyRouter> = Layer.e
         }
         if (hostname === nixCacheDirectFetchHost) {
           return nixCacheHandler.pipe(
-            requireNixCacheFetchAuthMiddleware(),
+            requireNixCacheFetchAuthMiddleware('readWrite'),
+            catchProxyRouteErrorsMiddleware(
+              (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
+              targetUrl,
+            ),
+          )
+        }
+        if (hostname === nixCacheDirectFetchReadHost) {
+          return nixCacheReadOnlyHandler.pipe(
+            requireNixCacheReadOnlyMethodMiddleware(),
+            requireNixCacheFetchAuthMiddleware('readOnly'),
             catchProxyRouteErrorsMiddleware(
               (request, url) => `Request ${request.method} ${url.pathname} is not allowed for host ${url.hostname}`,
               targetUrl,
@@ -124,6 +166,7 @@ export const buildNixCacheEnvContext = (
       NixCacheAccessConfig,
       makeNixCacheAccessConfig({
         CF_ACCESS_AUD: env.CF_ACCESS_AUD,
+        CF_ACCESS_READ_AUD: env.CF_ACCESS_READ_AUD,
         CF_ACCESS_TEAM_DOMAIN: env.CF_ACCESS_TEAM_DOMAIN,
       }),
     ),

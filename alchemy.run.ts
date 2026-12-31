@@ -121,6 +121,7 @@ const createProjektorProxyWorker = Effect.gen(function* () {
 const createNixCacheProxyWorker = Effect.gen(function* () {
   const cfAccessTeamDomain = yield* Config.String('CF_ACCESS_TEAM_DOMAIN')
   const cfAccessAud = yield* Config.String('CF_ACCESS_AUD')
+  const cfAccessReadAud = yield* Config.String('CF_ACCESS_READ_AUD')
   const nixCacheSigningKey = yield* bindWorkerSecret('NIX_CACHE_SIGNING_KEY')
   const nixCacheBucket = yield* Cloudflare.R2.Bucket('auth-proxy-nix-cache-bucket', {
     name: 'auth-proxy-nix-cache',
@@ -130,11 +131,13 @@ const createNixCacheProxyWorker = Effect.gen(function* () {
   return yield* Cloudflare.Worker('auth-proxy-nix-cache', {
     compatibility: workerCompatibility,
     domain: {
+      aliases: ['nix-cache-ci-read.totto2727.dev'],
       name: 'nix-cache-ci.totto2727.dev',
       previews: false,
     },
     env: {
       CF_ACCESS_AUD: cfAccessAud,
+      CF_ACCESS_READ_AUD: cfAccessReadAud,
       CF_ACCESS_TEAM_DOMAIN: cfAccessTeamDomain,
       NIX_CACHE_BUCKET: nixCacheBucket,
       NIX_CACHE_SIGNING_KEY: nixCacheSigningKey,

@@ -38,6 +38,7 @@ jobs:
           NIX_CACHE_SIGNING_KEY: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
           CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
+          CF_ACCESS_READ_AUD: ${{ vars.CF_ACCESS_READ_AUD }}
         run: |
           eval "$(nix print-dev-env "$GITHUB_WORKSPACE#ci")"
           vp run deploy

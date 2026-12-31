@@ -9,16 +9,17 @@ import {
   makeTestNixCacheRuntime,
   signAccessJwt,
   testAccessAud,
+  testAccessReadAud,
   testAccessTeamDomain,
   withAccessJwt,
 } from '#tests/access-jwt-harness.ts'
-import type { TestAccessJwk } from '#tests/access-jwt-harness.ts'
+import type { TestAccessJwk, TestRsaKeyPair } from '#tests/access-jwt-harness.ts'
 import { invokeRuntimeFetch, runPromise } from '#tests/gateway-boundary.ts'
 import { generateTestNixSigningKey, makeMockNixCacheBucket } from '#tests/nix-cache-harness.ts'
 
 import type { AuthProxyRuntime } from './gateway-middleware.ts'
 import { httpStatusForbidden, httpStatusInternalServerError, httpStatusOk } from './http-status.ts'
-import { nixCacheDirectFetchHost } from './workers/nix-cache-runtime.ts'
+import { nixCacheDirectFetchHost, nixCacheDirectFetchReadHost } from './workers/nix-cache-runtime.ts'
 import type { NixCacheProxyRuntimeEnv } from './workers/nix-cache-runtime.ts'
 
 const millisPerSecond = 1000
@@ -33,24 +34,40 @@ const currentNowSeconds = Effect.sync(() => Math.floor(DateTime.toEpochMillis(Da
 
 const makeBaseEnv = (secretKey: string): NixCacheProxyRuntimeEnv => ({
   CF_ACCESS_AUD: testAccessAud,
+  CF_ACCESS_READ_AUD: testAccessReadAud,
   CF_ACCESS_TEAM_DOMAIN: testAccessTeamDomain,
   NIX_CACHE_BUCKET: makeMockNixCacheBucket().bucket,
   NIX_CACHE_SIGNING_KEY: secretKey,
 })
 
+interface AccessConfigFixture {
+  baseEnv: NixCacheProxyRuntimeEnv
+  fetchCountRef: Ref.Ref<number>
+  keyPair: TestRsaKeyPair
+  mockBucket: ReturnType<typeof makeMockNixCacheBucket>
+  nowSeconds: number
+  runtime: AuthProxyRuntime<NixCacheProxyRuntimeEnv>
+}
+
+const setupAccessConfigFixture = (kid: string): Effect.Effect<AccessConfigFixture, never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const keyPair = yield* generateTestRsaKeyPair(kid)
+    const keysRef = yield* Ref.make<TestAccessJwk[]>([keyPair.jwk])
+    const fetchCountRef = yield* Ref.make(initialCount)
+    const runtime = makeTestNixCacheRuntime(makeJwksHttpClient(keysRef, fetchCountRef))
+    yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
+    const secretKey = yield* generateTestNixSigningKey('nix-cache-api.totto2727.dev-1')
+    const mockBucket = makeMockNixCacheBucket()
+    const baseEnv: NixCacheProxyRuntimeEnv = { ...makeBaseEnv(secretKey), NIX_CACHE_BUCKET: mockBucket.bucket }
+    const nowSeconds = yield* currentNowSeconds
+    return { baseEnv, fetchCountRef, keyPair, mockBucket, nowSeconds, runtime }
+  })
+
 describe('auth-proxy-nix-cache Access config fail-closed validation', () => {
   it.effect('returns 500 when CF_ACCESS_TEAM_DOMAIN or CF_ACCESS_AUD is missing, blank, or invalid', () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const keyPair = yield* generateTestRsaKeyPair('kid-config-1')
-        const keysRef = yield* Ref.make<TestAccessJwk[]>([keyPair.jwk])
-        const fetchCountRef = yield* Ref.make(initialCount)
-        const runtime = makeTestNixCacheRuntime(makeJwksHttpClient(keysRef, fetchCountRef))
-        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
-
-        const secretKey = yield* generateTestNixSigningKey('nix-cache-api.totto2727.dev-1')
-        const baseEnv = makeBaseEnv(secretKey)
-        const nowSeconds = yield* currentNowSeconds
+        const { baseEnv, fetchCountRef, keyPair, nowSeconds, runtime } = yield* setupAccessConfigFixture('kid-config-1')
         const jwt = yield* signAccessJwt({ keyPair, nowSeconds })
         const req = withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchHost}/nix-cache-info`), jwt)
 
@@ -66,15 +83,162 @@ describe('auth-proxy-nix-cache Access config fail-closed validation', () => {
           invokeRuntimeFetch(runtime, req, env).pipe(Effect.map((res) => res.status)),
         )
 
+        expect(statuses).toStrictEqual(badEnvs.map(() => httpStatusInternalServerError))
+        expect(yield* Ref.get(fetchCountRef)).toBe(initialCount)
+      }),
+    ),
+  )
+
+  it.effect('returns 500 on RO host for invalid team domain or CF_ACCESS_READ_AUD before method or JWKS checks', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseEnv, fetchCountRef, keyPair, nowSeconds, runtime } =
+          yield* setupAccessConfigFixture('kid-config-ro')
+        const readJwt = yield* signAccessJwt({
+          keyPair,
+          nowSeconds,
+          payloadOverrides: { aud: [testAccessReadAud] },
+        })
+        const getReq = withAccessJwt(
+          HttpClientRequest.get(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`),
+          readJwt,
+        )
+        const putBase = HttpClientRequest.put(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`).pipe(
+          HttpClientRequest.bodyText(sampleCacheInfo),
+        )
+        const badEnvs: NixCacheProxyRuntimeEnv[] = [
+          { ...baseEnv, CF_ACCESS_TEAM_DOMAIN: undefined },
+          { ...baseEnv, CF_ACCESS_TEAM_DOMAIN: '   ' },
+          { ...baseEnv, CF_ACCESS_TEAM_DOMAIN: `https://${testAccessTeamDomain}` },
+          { ...baseEnv, CF_ACCESS_READ_AUD: undefined },
+          { ...baseEnv, CF_ACCESS_READ_AUD: '   ' },
+        ]
+        const getStatuses = yield* Effect.forEach(badEnvs, (env) =>
+          invokeRuntimeFetch(runtime, getReq, env).pipe(Effect.map((res) => res.status)),
+        )
+        const putStatus = yield* invokeRuntimeFetch(runtime, withAccessJwt(putBase, readJwt), {
+          ...baseEnv,
+          CF_ACCESS_READ_AUD: undefined,
+        }).pipe(Effect.map((res) => res.status))
+
+        expect([...getStatuses, putStatus]).toStrictEqual(
+          [...badEnvs, putBase].map(() => httpStatusInternalServerError),
+        )
+        expect(yield* Ref.get(fetchCountRef)).toBe(initialCount)
+      }),
+    ),
+  )
+})
+
+describe('auth-proxy-nix-cache Access AUD independence and distinctness', () => {
+  it.effect('validates CF_ACCESS_AUD and CF_ACCESS_READ_AUD independently per target host', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseEnv, keyPair, mockBucket, nowSeconds, runtime } =
+          yield* setupAccessConfigFixture('kid-config-indep')
+        yield* runPromise(async () => mockBucket.bucket.put('nix-cache-info', sampleCacheInfo))
+        const rwJwt = yield* signAccessJwt({ keyPair, nowSeconds })
+        const roJwt = yield* signAccessJwt({
+          keyPair,
+          nowSeconds,
+          payloadOverrides: { aud: [testAccessReadAud] },
+        })
+        const rwReq = withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchHost}/nix-cache-info`), rwJwt)
+        const roReq = withAccessJwt(
+          HttpClientRequest.get(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`),
+          roJwt,
+        )
+        const onlyRwEnv: NixCacheProxyRuntimeEnv = { ...baseEnv, CF_ACCESS_READ_AUD: undefined }
+        const onlyRoEnv: NixCacheProxyRuntimeEnv = { ...baseEnv, CF_ACCESS_AUD: '   ' }
+        const statuses = yield* Effect.all([
+          invokeRuntimeFetch(runtime, rwReq, onlyRwEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, roReq, onlyRwEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, roReq, onlyRoEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, rwReq, onlyRoEnv).pipe(Effect.map((res) => res.status)),
+        ])
+
         expect(statuses).toStrictEqual([
+          httpStatusOk,
           httpStatusInternalServerError,
+          httpStatusOk,
           httpStatusInternalServerError,
+        ])
+      }),
+    ),
+  )
+
+  it.effect('fails closed with 500 on both hosts when CF_ACCESS_AUD and CF_ACCESS_READ_AUD match after trimming', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseEnv, fetchCountRef, keyPair, mockBucket, nowSeconds, runtime } =
+          yield* setupAccessConfigFixture('kid-config-dup')
+        const jwt = yield* signAccessJwt({ keyPair, nowSeconds })
+        const rwReq = withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchHost}/nix-cache-info`), jwt)
+        const roReq = withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`), jwt)
+        const exactDupEnv: NixCacheProxyRuntimeEnv = { ...baseEnv, CF_ACCESS_READ_AUD: testAccessAud }
+        const paddedDupEnv: NixCacheProxyRuntimeEnv = { ...baseEnv, CF_ACCESS_READ_AUD: `  ${testAccessAud}  ` }
+        const statuses = yield* Effect.all([
+          invokeRuntimeFetch(runtime, rwReq, exactDupEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, roReq, exactDupEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, rwReq, paddedDupEnv).pipe(Effect.map((res) => res.status)),
+          invokeRuntimeFetch(runtime, roReq, paddedDupEnv).pipe(Effect.map((res) => res.status)),
+        ])
+
+        expect(statuses).toStrictEqual([
           httpStatusInternalServerError,
           httpStatusInternalServerError,
           httpStatusInternalServerError,
           httpStatusInternalServerError,
         ])
         expect(yield* Ref.get(fetchCountRef)).toBe(initialCount)
+        expect([mockBucket.getCount(), mockBucket.headCount(), mockBucket.putCount()]).toStrictEqual([
+          initialCount,
+          initialCount,
+          initialCount,
+        ])
+      }),
+    ),
+  )
+})
+
+describe('auth-proxy-nix-cache cross-audience isolation', () => {
+  it.effect('rejects RW JWT on RO host and RO JWT on RW host with 403 before touching R2', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const keyPair = yield* generateTestRsaKeyPair('kid-cross-aud')
+        const keysRef = yield* Ref.make<TestAccessJwk[]>([keyPair.jwk])
+        const fetchCountRef = yield* Ref.make(initialCount)
+        const runtime = makeTestNixCacheRuntime(makeJwksHttpClient(keysRef, fetchCountRef))
+        yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
+
+        const secretKey = yield* generateTestNixSigningKey('nix-cache-api.totto2727.dev-1')
+        const mockBucket = makeMockNixCacheBucket()
+        const env: NixCacheProxyRuntimeEnv = { ...makeBaseEnv(secretKey), NIX_CACHE_BUCKET: mockBucket.bucket }
+        const nowSeconds = yield* currentNowSeconds
+        const rwJwt = yield* signAccessJwt({ keyPair, nowSeconds })
+        const roJwt = yield* signAccessJwt({
+          keyPair,
+          nowSeconds,
+          payloadOverrides: { aud: [testAccessReadAud] },
+        })
+
+        const rwOnRo = yield* invokeRuntimeFetch(
+          runtime,
+          withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`), rwJwt),
+          env,
+        )
+        const roOnRw = yield* invokeRuntimeFetch(
+          runtime,
+          withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchHost}/nix-cache-info`), roJwt),
+          env,
+        )
+
+        expect([rwOnRo.status, roOnRw.status]).toStrictEqual([httpStatusForbidden, httpStatusForbidden])
+        expect([mockBucket.getCount(), mockBucket.headCount(), mockBucket.putCount()]).toStrictEqual([
+          initialCount,
+          initialCount,
+          initialCount,
+        ])
       }),
     ),
   )
@@ -203,6 +367,36 @@ describe('auth-proxy-nix-cache JWKS caching and key rotation', () => {
           expectedInitialFetchCount,
           expectedRotatedFetchCount,
         ])
+      }),
+    ),
+  )
+
+  it.effect('shares the teamDomain-keyed JWKS cache across RW and RO DirectFetch hosts', () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const keyPair = yield* generateTestRsaKeyPair('kid-shared-jwks')
+        const { env, fetchCountRef, runtime } = yield* setupRotationFixture([keyPair.jwk])
+        const nowSeconds = yield* currentNowSeconds
+
+        const rwJwt = yield* signAccessJwt({ keyPair, nowSeconds })
+        const roJwt = yield* signAccessJwt({
+          keyPair,
+          nowSeconds,
+          payloadOverrides: { aud: [testAccessReadAud] },
+        })
+        const rwRead = yield* invokeRuntimeFetch(
+          runtime,
+          withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchHost}/nix-cache-info`), rwJwt),
+          env,
+        )
+        const roRead = yield* invokeRuntimeFetch(
+          runtime,
+          withAccessJwt(HttpClientRequest.get(`https://${nixCacheDirectFetchReadHost}/nix-cache-info`), roJwt),
+          env,
+        )
+
+        expect([rwRead.status, roRead.status]).toStrictEqual([httpStatusOk, httpStatusOk])
+        expect(yield* Ref.get(fetchCountRef)).toBe(expectedInitialFetchCount)
       }),
     ),
   )
