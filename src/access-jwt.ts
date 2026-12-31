@@ -19,7 +19,7 @@ import { HttpClient, HttpClientRequest, HttpClientResponse, HttpMiddleware, Http
 import type { HttpServerResponse } from 'effect/http'
 
 import { NixCacheAccessConfig } from './nix-cache-access-config.ts'
-import type { ValidatedAccessConfig } from './nix-cache-access-config.ts'
+import type { NixCacheAccessTarget, ValidatedAccessConfig } from './nix-cache-access-config.ts'
 import { makeDomainProxyError } from './proxy.ts'
 import type { DomainProxyError } from './proxy.ts'
 
@@ -42,11 +42,9 @@ export type FetchPrincipal = Data.TaggedEnum<{
 export const makeFetchPrincipal = Data.taggedEnum<FetchPrincipal>()
 
 export interface NixCacheFetchAuthShape {
-  verifyAuthenticated: Effect.Effect<
-    FetchPrincipal,
-    DomainProxyError,
-    HttpServerRequest.HttpServerRequest | NixCacheAccessConfig
-  >
+  verifyAuthenticated: (
+    target: NixCacheAccessTarget,
+  ) => Effect.Effect<FetchPrincipal, DomainProxyError, HttpServerRequest.HttpServerRequest | NixCacheAccessConfig>
 }
 
 export class NixCacheFetchAuth extends Context.Service<NixCacheFetchAuth, NixCacheFetchAuthShape>()(
@@ -54,11 +52,12 @@ export class NixCacheFetchAuth extends Context.Service<NixCacheFetchAuth, NixCac
 ) {}
 
 export const nixCacheFetchAuthDeny: NixCacheFetchAuthShape = {
-  verifyAuthenticated: Effect.fail(
-    makeDomainProxyError.ProxyForbidden({
-      reason: 'Direct fetch endpoint requires Cloudflare Access authentication',
-    }),
-  ),
+  verifyAuthenticated: () =>
+    Effect.fail(
+      makeDomainProxyError.ProxyForbidden({
+        reason: 'Direct fetch endpoint requires Cloudflare Access authentication',
+      }),
+    ),
 }
 
 export const NixCacheFetchAuthDeny: Layer.Layer<NixCacheFetchAuth> = Layer.succeed(
@@ -303,44 +302,47 @@ export const NixCacheFetchAuthLive: Layer.Layer<NixCacheFetchAuth, never, HttpCl
       const jwksCacheRef = yield* SynchronizedRef.make(Record.empty<string, CachedJwks>())
 
       return {
-        verifyAuthenticated: Effect.gen(function* () {
-          const accessConfig = yield* NixCacheAccessConfig
-          const validatedConfig = yield* accessConfig.config
-          const request = yield* HttpServerRequest.HttpServerRequest
-          const rawJwt = request.headers['cf-access-jwt-assertion']
-          if (Predicate.isNullish(rawJwt) || String.isEmpty(String.trim(rawJwt))) {
-            return yield* Effect.fail(forbidden('Missing Cf-Access-Jwt-Assertion header'))
-          }
-          const parsedJwt = yield* parseAccessJwt(rawJwt)
-          const nowMillis = yield* Clock.currentTimeMillis
-          const nowSeconds = Math.floor(nowMillis / millisPerSecond)
-          yield* validateJwtClaims(parsedJwt.payload, validatedConfig, nowSeconds)
-          const verificationKey = yield* resolveVerificationKey({
-            cacheRef: jwksCacheRef,
-            httpClient,
-            kid: parsedJwt.header.kid,
-            nowMillis,
-            teamDomain: validatedConfig.teamDomain,
-          })
-          const verified = yield* verifyRs256Signature({
-            key: verificationKey,
-            signatureBytes: parsedJwt.signatureBytes,
-            signatureService,
-            signingInput: parsedJwt.signingInput,
-          })
-          if (!verified) {
-            return yield* Effect.fail(forbidden('Invalid Cloudflare Access JWT signature'))
-          }
-          return makeFetchPrincipal.CloudflareAccessServiceToken({
-            commonName: parsedJwt.payload.common_name,
-            issuer: parsedJwt.payload.iss,
-          })
-        }),
+        verifyAuthenticated: (target) =>
+          Effect.gen(function* () {
+            const accessConfig = yield* NixCacheAccessConfig
+            const validatedConfig = yield* accessConfig.configFor(target)
+            const request = yield* HttpServerRequest.HttpServerRequest
+            const rawJwt = request.headers['cf-access-jwt-assertion']
+            if (Predicate.isNullish(rawJwt) || String.isEmpty(String.trim(rawJwt))) {
+              return yield* Effect.fail(forbidden('Missing Cf-Access-Jwt-Assertion header'))
+            }
+            const parsedJwt = yield* parseAccessJwt(rawJwt)
+            const nowMillis = yield* Clock.currentTimeMillis
+            const nowSeconds = Math.floor(nowMillis / millisPerSecond)
+            yield* validateJwtClaims(parsedJwt.payload, validatedConfig, nowSeconds)
+            const verificationKey = yield* resolveVerificationKey({
+              cacheRef: jwksCacheRef,
+              httpClient,
+              kid: parsedJwt.header.kid,
+              nowMillis,
+              teamDomain: validatedConfig.teamDomain,
+            })
+            const verified = yield* verifyRs256Signature({
+              key: verificationKey,
+              signatureBytes: parsedJwt.signatureBytes,
+              signatureService,
+              signingInput: parsedJwt.signingInput,
+            })
+            if (!verified) {
+              return yield* Effect.fail(forbidden('Invalid Cloudflare Access JWT signature'))
+            }
+            return makeFetchPrincipal.CloudflareAccessServiceToken({
+              commonName: parsedJwt.payload.common_name,
+              issuer: parsedJwt.payload.iss,
+            })
+          }),
       }
     }),
   )
 
-export const requireNixCacheFetchAuthMiddleware = (): (<E, R>(
+export const requireNixCacheFetchAuthMiddleware = (
+  target: NixCacheAccessTarget,
+): (<E, R>(
   app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R | HttpServerRequest.HttpServerRequest>,
 ) => Effect.Effect<
   HttpServerResponse.HttpServerResponse,
@@ -350,7 +352,7 @@ export const requireNixCacheFetchAuthMiddleware = (): (<E, R>(
   HttpMiddleware.make((app) =>
     Effect.gen(function* () {
       const fetchAuth = yield* NixCacheFetchAuth
-      yield* fetchAuth.verifyAuthenticated
+      yield* fetchAuth.verifyAuthenticated(target)
       return yield* app
     }),
   )

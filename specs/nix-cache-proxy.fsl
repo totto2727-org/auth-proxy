@@ -1,23 +1,45 @@
 // Formal specification of auth-proxy-nix-cache.
 // Mirrors src/access-jwt.ts, src/nix-cache-access-config.ts, src/nix-cache-proxy.ts,
 // src/nix-cache-format.ts, and src/workers/nix-cache-runtime.ts 1-to-1:
-// - 1 Worker · 2 Entrypoints:
-//   - GatewayHandle: accepts only nix-cache-api.totto2727.dev with verified GatewayAuth; denies nix-cache-ci.totto2727.dev and other hosts (403)
-//   - DirectFetch: accepts only nix-cache-ci.totto2727.dev with valid Access config (500 if invalid) and verified Cf-Access-Jwt-Assertion (403 if invalid); denies nix-cache-api.totto2727.dev and other hosts (403)
-// - Methods: GET, HEAD, PUT (405 Method Not Allowed for other methods)
+// - 1 Worker · 2 Entrypoints · 3 Hosts:
+//   - GatewayHandle: accepts only nix-cache-api.totto2727.dev with verified GatewayAuth; denies nix-cache-ci.totto2727.dev, nix-cache-ci-read.totto2727.dev, and other hosts (403)
+//   - DirectFetch (RW): accepts nix-cache-ci.totto2727.dev with valid Access config (500 if invalid) and verified Cf-Access-Jwt-Assertion (403 if invalid); denies nix-cache-api.totto2727.dev and other hosts (403)
+//   - DirectFetch (RO): accepts nix-cache-ci-read.totto2727.dev with valid Access config / distinct CF_ACCESS_READ_AUD (500 if invalid), verified Cf-Access-Jwt-Assertion (403 if invalid), and GET/HEAD only (403 for PUT/other before R2/Cache/signing)
+// - Methods: GET, HEAD, PUT on RW hosts (405 Method Not Allowed for other methods); GET, HEAD only on RO host (403 Forbidden for PUT/other methods)
 // - Paths: /nix-cache-info, /<32-char-nixbase32>.narinfo, /nar/<valid-nar-filename> (no query strings)
 // - Writes: R2 persistence + Cache API invalidation; .narinfo writes require valid fields, store hash match, and Ed25519 signing
 // - Egress: private R2 bucket + Worker Cache API (+ Access JWKS fetch on DirectFetch); never invokes Gateway next()
 
-@requirement("REQ-NIX-000", "auth-proxy-nix-cache dual-entrypoint auth enforcement, path/method policy, R2 isolation, and Worker-side Ed25519 narinfo signing")
+@requirement("REQ-NIX-000", "auth-proxy-nix-cache dual-entrypoint three-host auth enforcement, read-only isolation, path/method policy, R2 isolation, and Worker-side Ed25519 narinfo signing")
 spec NixCacheProxy {
-  enum Phase { Idle, Handled }
-  enum Entrypoint { GatewayHandle, DirectFetch }
-  enum Host { HNixCacheApi, HNixCacheCi, HOther }
-  enum AuthInput { AuthValid, AuthDenied, AccessConfigBad }
-  enum WriteCheck { WriteOk, MetadataInvalid, SigningKeyInvalid }
-  enum Method { MGet, MHead, MPut, MOther }
-  enum TargetPath { PCacheInfo, PNarInfo, PNar, PMalformed, PUnmatched }
+  enum Phase {
+    Idle, Handled
+  }
+
+  enum Entrypoint {
+    GatewayHandle, DirectFetch
+  }
+
+  enum Host {
+    HNixCacheApi, HNixCacheCi, HNixCacheCiRead, HOther
+  }
+
+  enum AuthInput {
+    AuthValid, AuthDenied, AccessConfigBad
+  }
+
+  enum WriteCheck {
+    WriteOk, MetadataInvalid, SigningKeyInvalid
+  }
+
+  enum Method {
+    MGet, MHead, MPut, MOther
+  }
+
+  enum TargetPath {
+    PCacheInfo, PNarInfo, PNar, PMalformed, PUnmatched
+  }
+
   enum Outcome {
     Pending,
     ServedRead,
@@ -71,109 +93,153 @@ spec NixCacheProxy {
 
   @requirement("REQ-NIX-001", "Enforce entrypoint/host isolation, GatewayAuth or Access JWT auth, method/path/query validation, R2 access, Cache API invalidation, and narinfo signing")
   action handle_request(
-    req_entrypoint: Entrypoint,
-    req_host: Host,
-    req_auth: AuthInput,
-    req_method: Method,
-    req_path: TargetPath,
-    req_has_query: Bool,
-    req_write_check: WriteCheck
+  req_entrypoint: Entrypoint,
+  req_host: Host,
+  req_auth: AuthInput,
+  req_method: Method,
+  req_path: TargetPath,
+  req_has_query: Bool,
+  req_write_check: WriteCheck
   ) {
     requires phase == Idle
     phase = Handled
     entrypoint = req_entrypoint
     host = req_host
-    gw_authed = (req_entrypoint == GatewayHandle and req_auth == AuthValid)
-    access_config_valid = (req_auth != AccessConfigBad)
-    access_jwt_valid = (req_entrypoint == DirectFetch and req_auth == AuthValid)
+    gw_authed =(req_entrypoint == GatewayHandle and req_auth == AuthValid)
+    access_config_valid =(req_auth != AccessConfigBad)
+    access_jwt_valid =(req_entrypoint == DirectFetch and req_auth == AuthValid)
     method = req_method
     target_path = req_path
     has_query = req_has_query
-    metadata_valid = (req_write_check != MetadataInvalid)
-    signing_key_valid = (req_write_check != SigningKeyInvalid)
+    metadata_valid =(req_write_check != MetadataInvalid)
+    signing_key_valid =(req_write_check != SigningKeyInvalid)
     called_next = false
 
     if (req_entrypoint == GatewayHandle and req_host != HNixCacheApi) or
-       (req_entrypoint == DirectFetch and req_host != HNixCacheCi) {
+    (req_entrypoint == DirectFetch and req_host != HNixCacheCi and req_host != HNixCacheCiRead) {
       accessed_r2 = false
       narinfo_signed = false
       cache_invalidated = false
       outcome = Denied403
-    } else {
+    }
+
+    else {
       if req_entrypoint == DirectFetch and req_auth == AccessConfigBad {
         accessed_r2 = false
         narinfo_signed = false
         cache_invalidated = false
         outcome = Denied500
-      } else {
-        if req_auth != AuthValid or req_path == PUnmatched {
+      }
+
+      else {
+        if req_auth != AuthValid {
           accessed_r2 = false
           narinfo_signed = false
           cache_invalidated = false
           outcome = Denied403
-        } else {
-          if req_method == MOther {
+        }
+
+        else {
+          if req_host == HNixCacheCiRead and(req_method == MPut or req_method == MOther) {
             accessed_r2 = false
             narinfo_signed = false
             cache_invalidated = false
-            outcome = Denied405
-          } else {
-            if req_has_query {
+            outcome = Denied403
+          }
+
+          else {
+            if req_path == PUnmatched {
               accessed_r2 = false
               narinfo_signed = false
               cache_invalidated = false
-              outcome = Denied400
-            } else {
-              if req_path == PMalformed {
+              outcome = Denied403
+            }
+
+            else {
+              if req_method == MOther {
                 accessed_r2 = false
                 narinfo_signed = false
                 cache_invalidated = false
-                if req_method == MPut {
-                  outcome = Denied400
-                } else {
-                  outcome = Denied404
-                }
-              } else {
-                if req_method == MGet or req_method == MHead {
-                  accessed_r2 = true
+                outcome = Denied405
+              }
+
+              else {
+                if req_has_query {
+                  accessed_r2 = false
                   narinfo_signed = false
                   cache_invalidated = false
-                  outcome = ServedRead
-                } else {
-                  if req_path == PCacheInfo {
+                  outcome = Denied400
+                }
+
+                else {
+                  if req_path == PMalformed {
+                    accessed_r2 = false
                     narinfo_signed = false
-                    if req_write_check == MetadataInvalid {
-                      accessed_r2 = false
-                      cache_invalidated = false
+                    cache_invalidated = false
+                    if req_method == MPut {
                       outcome = Denied400
-                    } else {
-                      accessed_r2 = true
-                      cache_invalidated = true
-                      outcome = WroteCacheInfo
                     }
-                  } else {
-                    if req_path == PNar {
+
+                    else {
+                      outcome = Denied404
+                    }
+                  }
+
+                  else {
+                    if req_method == MGet or req_method == MHead {
                       accessed_r2 = true
                       narinfo_signed = false
-                      cache_invalidated = true
-                      outcome = WroteNar
-                    } else {
-                      if req_write_check == SigningKeyInvalid {
-                        accessed_r2 = false
+                      cache_invalidated = false
+                      outcome = ServedRead
+                    }
+
+                    else {
+                      if req_path == PCacheInfo {
                         narinfo_signed = false
-                        cache_invalidated = false
-                        outcome = Denied500
-                      } else {
                         if req_write_check == MetadataInvalid {
                           accessed_r2 = false
-                          narinfo_signed = false
                           cache_invalidated = false
                           outcome = Denied400
-                        } else {
+                        }
+
+                        else {
                           accessed_r2 = true
-                          narinfo_signed = true
                           cache_invalidated = true
-                          outcome = WroteSignedNarinfo
+                          outcome = WroteCacheInfo
+                        }
+                      }
+
+                      else {
+                        if req_path == PNar {
+                          accessed_r2 = true
+                          narinfo_signed = false
+                          cache_invalidated = true
+                          outcome = WroteNar
+                        }
+
+                        else {
+                          if req_write_check == SigningKeyInvalid {
+                            accessed_r2 = false
+                            narinfo_signed = false
+                            cache_invalidated = false
+                            outcome = Denied500
+                          }
+
+                          else {
+                            if req_write_check == MetadataInvalid {
+                              accessed_r2 = false
+                              narinfo_signed = false
+                              cache_invalidated = false
+                              outcome = Denied400
+                            }
+
+                            else {
+                              accessed_r2 = true
+                              narinfo_signed = true
+                              cache_invalidated = true
+                              outcome = WroteSignedNarinfo
+                            }
+                          }
                         }
                       }
                     }
@@ -214,9 +280,9 @@ spec NixCacheProxy {
 
   @requirement("REQ-NIX-SEC-001", "R2 storage access requires strict entrypoint-to-host isolation and verified auth")
   invariant AuthBeforeStorage {
-    (phase == Handled and accessed_r2) => (
-      (entrypoint == GatewayHandle and host == HNixCacheApi and gw_authed) or
-      (entrypoint == DirectFetch and host == HNixCacheCi and access_config_valid and access_jwt_valid)
+    (phase == Handled and accessed_r2) =>(
+    (entrypoint == GatewayHandle and host == HNixCacheApi and gw_authed) or
+    (entrypoint == DirectFetch and(host == HNixCacheCi or host == HNixCacheCiRead) and access_config_valid and access_jwt_valid)
     )
   }
 
@@ -227,23 +293,35 @@ spec NixCacheProxy {
 
   @requirement("REQ-NIX-SEC-003", "R2 writes require valid nix-cache object path, no query string, and Cache API invalidation")
   invariant WriteRequiresValidPathAndCacheInvalidation {
-    (phase == Handled and (outcome == WroteCacheInfo or outcome == WroteNar or outcome == WroteSignedNarinfo)) => (
-      method == MPut and not has_query and
-      (target_path == PCacheInfo or target_path == PNar or target_path == PNarInfo) and
-      cache_invalidated and accessed_r2
+    (phase == Handled and(outcome == WroteCacheInfo or outcome == WroteNar or outcome == WroteSignedNarinfo)) =>(
+    method == MPut and not has_query and
+    (target_path == PCacheInfo or target_path == PNar or target_path == PNarInfo) and
+    cache_invalidated and accessed_r2
     )
   }
 
   @requirement("REQ-NIX-SEC-004", "Persisted narinfo objects are always validated and signed with a valid Ed25519 key")
   invariant NarinfoWriteAlwaysSigned {
-    (phase == Handled and outcome == WroteSignedNarinfo) => (
-      target_path == PNarInfo and metadata_valid and signing_key_valid and narinfo_signed and cache_invalidated
+    (phase == Handled and outcome == WroteSignedNarinfo) =>(
+    target_path == PNarInfo and metadata_valid and signing_key_valid and narinfo_signed and cache_invalidated
     )
   }
 
   @requirement("REQ-NIX-SEC-005", "Unsupported HTTP methods never access R2")
   invariant UnsupportedMethodsNeverAccessR2 {
     (phase == Handled and method == MOther) => not accessed_r2
+  }
+
+  @requirement("REQ-NIX-SEC-006", "Read-only DirectFetch host only serves GET/HEAD reads and never writes, signs narinfo, invalidates cache, or accesses R2 on non-GET/HEAD methods")
+  invariant ReadOnlyHostNeverWrites {
+    (phase == Handled and host == HNixCacheCiRead) =>(
+    outcome != WroteCacheInfo and
+    outcome != WroteNar and
+    outcome != WroteSignedNarinfo and
+    not narinfo_signed and
+    not cache_invalidated and
+    ((method == MPut or method == MOther) => not accessed_r2)
+    )
   }
 
   @requirement("REQ-NIX-001", "Authenticated binary cache read is reachable via GatewayHandle")
@@ -274,5 +352,15 @@ spec NixCacheProxy {
   @requirement("REQ-NIX-001", "Authenticated Worker-signed narinfo upload is reachable via DirectFetch")
   reachable ReachDirectFetchPutSignedNarinfo {
     phase == Handled and entrypoint == DirectFetch and host == HNixCacheCi and outcome == WroteSignedNarinfo
+  }
+
+  @requirement("REQ-NIX-001", "Authenticated binary cache read is reachable via read-only DirectFetch host")
+  reachable ReachDirectFetchReadOnlyRead {
+    phase == Handled and entrypoint == DirectFetch and host == HNixCacheCiRead and outcome == ServedRead
+  }
+
+  @requirement("REQ-NIX-SEC-006", "Authenticated PUT on read-only DirectFetch host is denied with 403 without accessing R2")
+  reachable ReachDirectFetchReadOnlyPutDenied {
+    phase == Handled and entrypoint == DirectFetch and host == HNixCacheCiRead and method == MPut and access_config_valid and access_jwt_valid and outcome == Denied403 and not accessed_r2
   }
 }

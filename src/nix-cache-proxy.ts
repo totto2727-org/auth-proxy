@@ -5,6 +5,7 @@ import { Headers, HttpRouter, HttpServerRequest, HttpServerResponse } from 'effe
 import {
   httpStatusBadGateway,
   httpStatusBadRequest,
+  httpStatusForbidden,
   httpStatusInternalServerError,
   httpStatusMethodNotAllowed,
   httpStatusNotFound,
@@ -24,7 +25,7 @@ import { dateAtLeast, dateBefore, httpDate, matchesEtag, parseRange } from './ni
 import type { ByteRange } from './nix-cache-http.ts'
 import { parseNixSigningKey } from './nix-cache-signing.ts'
 import { extractStreamingNarBody, putNarWithFixedLength, readBoundedStreamBytes } from './nix-cache-upload.ts'
-import { errorResponse, resolveTargetUrl } from './proxy.ts'
+import { errorResponse, resolveTargetUrl, routesForMethods } from './proxy.ts'
 
 const bytesPerKilobyte = 1024
 const bytesPerMegabyte = bytesPerKilobyte * bytesPerKilobyte
@@ -323,8 +324,11 @@ const readFromBucket = (
     return Option.getOrElse(second, () => emptyReply(httpStatusServiceUnavailable))
   })
 
+const httpReply = (status: number, message: string): NixCacheProxyError =>
+  makeNixCacheProxyError.HttpReply({ response: errorResponse(status, message) })
+
 const failWithReply = (status: number, message: string): Effect.Effect<never, NixCacheProxyError> =>
-  Effect.fail(makeNixCacheProxyError.HttpReply({ response: errorResponse(status, message) }))
+  Effect.fail(httpReply(status, message))
 
 const parseOptionalContentLength = (
   headerValue: string | undefined,
@@ -344,17 +348,26 @@ const parseOptionalContentLength = (
   return Effect.succeed(Option.some(parsed.value))
 }
 
+const putToBucket = (
+  key: string,
+  value: ReadableStream | Uint8Array | string,
+  contentType: string,
+): Effect.Effect<void, NixCacheProxyError, NixCacheBindings> =>
+  Effect.gen(function* () {
+    const { bucket } = yield* NixCacheBindings
+    yield* Effect.tryPromise({
+      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
+      try: async () => bucket.put(key, value, { httpMetadata: { contentType } }),
+    })
+  })
+
 const readMetadataBodyText = (
   request: HttpServerRequest.HttpServerRequest,
 ): Effect.Effect<string, NixCacheProxyError> =>
   Effect.gen(function* () {
     yield* parseOptionalContentLength(request.headers['content-length'], maxMetadataBytes)
     const text = yield* request.text.pipe(
-      Effect.mapError(() =>
-        makeNixCacheProxyError.HttpReply({
-          response: errorResponse(httpStatusBadRequest, 'Failed to read request body'),
-        }),
-      ),
+      Effect.mapError(() => httpReply(httpStatusBadRequest, 'Failed to read request body')),
     )
     if (textEncoder.encode(text).byteLength > maxMetadataBytes) {
       return yield* failWithReply(httpStatusPayloadTooLarge, 'Metadata body exceeds maximum allowed size')
@@ -367,30 +380,17 @@ const putNarBufferedFallback = (
   target: NixCacheObjectTarget,
 ): Effect.Effect<void, NixCacheProxyError, NixCacheBindings> =>
   Effect.gen(function* () {
-    const { bucket } = yield* NixCacheBindings
     const maybeBytes = yield* Effect.tryPromise({
-      catch: () =>
-        makeNixCacheProxyError.HttpReply({
-          response: errorResponse(httpStatusBadRequest, 'Failed to read NAR request body'),
-        }),
+      catch: () => httpReply(httpStatusBadRequest, 'Failed to read NAR request body'),
       try: async () => readBoundedStreamBytes(bodyStream, maxNarUploadBytes),
     })
     yield* Option.isNone(maybeBytes)
       ? failWithReply(httpStatusPayloadTooLarge, 'Request body exceeds maximum allowed size')
-      : Effect.tryPromise({
-          catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
-          try: async () =>
-            bucket.put(target.key, maybeBytes.value, {
-              httpMetadata: { contentType: contentTypeForTarget(target) },
-            }),
-        })
+      : putToBucket(target.key, maybeBytes.value, contentTypeForTarget(target))
   })
 
 const putOkResponse = (): HttpServerResponse.HttpServerResponse =>
-  HttpServerResponse.empty({
-    headers: { 'cache-control': 'no-store' },
-    status: httpStatusOk,
-  })
+  HttpServerResponse.empty({ headers: { 'cache-control': 'no-store' }, status: httpStatusOk })
 
 const putCacheInfo = (
   request: HttpServerRequest.HttpServerRequest,
@@ -400,32 +400,12 @@ const putCacheInfo = (
   Effect.gen(function* () {
     const bodyText = yield* readMetadataBodyText(request)
     const normalized = yield* parseAndValidateNixCacheInfo(bodyText).pipe(
-      Effect.mapError((formatError) =>
-        makeNixCacheProxyError.HttpReply({ response: errorResponse(httpStatusBadRequest, formatError.reason) }),
-      ),
+      Effect.mapError((formatError) => httpReply(httpStatusBadRequest, formatError.reason)),
     )
-    const { bucket, responseCache } = yield* NixCacheBindings
-    yield* Effect.tryPromise({
-      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
-      try: async () =>
-        bucket.put('nix-cache-info', normalized, {
-          httpMetadata: { contentType: contentTypeForTarget(target) },
-        }),
-    })
+    const { responseCache } = yield* NixCacheBindings
+    yield* putToBucket('nix-cache-info', normalized, contentTypeForTarget(target))
     yield* responseCache.delete(cacheKey)
     return putOkResponse()
-  })
-
-const putEmptyNar = (target: NixCacheObjectTarget): Effect.Effect<void, NixCacheProxyError, NixCacheBindings> =>
-  Effect.gen(function* () {
-    const { bucket } = yield* NixCacheBindings
-    yield* Effect.tryPromise({
-      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
-      try: async () =>
-        bucket.put(target.key, new Uint8Array(zeroBytes), {
-          httpMetadata: { contentType: contentTypeForTarget(target) },
-        }),
-    })
   })
 
 const putNar = (
@@ -436,18 +416,16 @@ const putNar = (
   Effect.gen(function* () {
     const contentLength = yield* parseOptionalContentLength(request.headers['content-length'], maxNarUploadBytes)
     const bodyStream = yield* extractStreamingNarBody(request, () =>
-      makeNixCacheProxyError.HttpReply({
-        response: errorResponse(httpStatusBadRequest, 'Failed to stream NAR request body'),
-      }),
+      httpReply(httpStatusBadRequest, 'Failed to stream NAR request body'),
     )
     const { bucket, createFixedLengthStream, responseCache } = yield* NixCacheBindings
     if (Option.isSome(contentLength) && contentLength.value === zeroBytes) {
-      yield* putEmptyNar(target)
+      yield* putToBucket(target.key, new Uint8Array(zeroBytes), contentTypeForTarget(target))
     } else if (Predicate.isNullish(bodyStream)) {
       if (Option.isSome(contentLength)) {
         return errorResponse(httpStatusBadRequest, 'NAR upload requires a request body')
       }
-      yield* putEmptyNar(target)
+      yield* putToBucket(target.key, new Uint8Array(zeroBytes), contentTypeForTarget(target))
     } else if (Option.isSome(contentLength) && Predicate.isNotNullish(createFixedLengthStream)) {
       yield* Effect.tryPromise({
         catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
@@ -480,13 +458,9 @@ const putNarinfo = (
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, NixCacheProxyError, NixCacheBindings | Signature.Signature> =>
   Effect.gen(function* () {
     const bodyText = yield* readMetadataBodyText(request)
-    const { bucket, responseCache, signingKey } = yield* NixCacheBindings
+    const { responseCache, signingKey } = yield* NixCacheBindings
     const parsedSigningKey = yield* parseNixSigningKey(Redacted.value(signingKey)).pipe(
-      Effect.mapError(() =>
-        makeNixCacheProxyError.HttpReply({
-          response: errorResponse(httpStatusInternalServerError, 'Nix cache signing configuration error'),
-        }),
-      ),
+      Effect.mapError(() => httpReply(httpStatusInternalServerError, 'Nix cache signing configuration error')),
     )
     const signedNarinfo = yield* parseAndSignNarinfo({
       expectedStoreHash: target.storeHash,
@@ -498,13 +472,7 @@ const putNarinfo = (
         NixSigningKeyError: () => failWithReply(httpStatusInternalServerError, 'Nix cache signing failure'),
       }),
     )
-    yield* Effect.tryPromise({
-      catch: (cause) => makeNixCacheProxyError.R2StorageFailure({ cause, operation: 'put' }),
-      try: async () =>
-        bucket.put(target.key, signedNarinfo, {
-          httpMetadata: { contentType: 'text/x-nix-narinfo' },
-        }),
-    })
+    yield* putToBucket(target.key, signedNarinfo, 'text/x-nix-narinfo')
     yield* responseCache.delete(cacheKey)
     return putOkResponse()
   })
@@ -549,41 +517,74 @@ const handleRead = (
 const describeR2StorageFailure = (operation: string, cause: unknown): Record<string, string> =>
   Predicate.isError(cause) ? { causeMessage: cause.message, causeName: cause.name, operation } : { operation }
 
+const nixCacheKey = (key: string): string => `https://nix-cache.internal/v1/${encodeURIComponent(key)}`
+
+const resolveValidatedTarget = (
+  request: HttpServerRequest.HttpServerRequest,
+): Effect.Effect<NixCacheObjectTarget, NixCacheProxyError> => {
+  const targetUrl = resolveTargetUrl(request)
+  if (Option.isNone(targetUrl)) {
+    return failWithReply(httpStatusBadRequest, 'Invalid target URL')
+  }
+  if (!String.isEmpty(targetUrl.value.search)) {
+    return failWithReply(httpStatusBadRequest, 'Query strings are not allowed on nix-cache paths')
+  }
+  const target = resolveNixCacheObjectTarget(targetUrl.value.pathname)
+  if (Option.isSome(target)) {
+    return Effect.succeed(target.value)
+  }
+  return request.method === 'PUT'
+    ? failWithReply(httpStatusBadRequest, 'Invalid nix-cache object path')
+    : Effect.fail(makeNixCacheProxyError.HttpReply({ response: emptyReply(httpStatusNotFound) }))
+}
+
+const catchNixCacheProxyErrors = <R>(
+  effect: Effect.Effect<HttpServerResponse.HttpServerResponse, NixCacheProxyError, R>,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
+  effect.pipe(
+    Effect.catchTags({
+      HttpReply: ({ response }) => Effect.succeed(response),
+      R2StorageFailure: ({ cause, operation }) =>
+        Effect.logError('nix-cache.r2.failed').pipe(
+          Effect.annotateLogs(describeR2StorageFailure(operation, cause)),
+          Effect.as(errorResponse(httpStatusBadGateway, 'Nix cache storage error')),
+        ),
+    }),
+  )
+
 const handleNixCacheRequest = Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest
   if (request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'PUT') {
     return emptyReply(httpStatusMethodNotAllowed, { allow: 'GET, HEAD, PUT' })
   }
-  const targetUrl = resolveTargetUrl(request)
-  if (Option.isNone(targetUrl)) {
-    return errorResponse(httpStatusBadRequest, 'Invalid target URL')
-  }
-  if (!String.isEmpty(targetUrl.value.search)) {
-    return errorResponse(httpStatusBadRequest, 'Query strings are not allowed on nix-cache paths')
-  }
-  const target = resolveNixCacheObjectTarget(targetUrl.value.pathname)
-  if (Option.isNone(target)) {
-    return request.method === 'PUT'
-      ? errorResponse(httpStatusBadRequest, 'Invalid nix-cache object path')
-      : emptyReply(httpStatusNotFound)
-  }
-  const cacheKey = `https://nix-cache.internal/v1/${encodeURIComponent(target.value.key)}`
+  const target = yield* resolveValidatedTarget(request)
+  const cacheKey = nixCacheKey(target.key)
   return request.method === 'PUT'
-    ? yield* handlePut(request, target.value, cacheKey)
-    : yield* handleRead(request, target.value, cacheKey)
-}).pipe(
-  Effect.catchTags({
-    HttpReply: ({ response }) => Effect.succeed(response),
-    R2StorageFailure: ({ cause, operation }) =>
-      Effect.logError('nix-cache.r2.failed').pipe(
-        Effect.annotateLogs(describeR2StorageFailure(operation, cause)),
-        Effect.as(errorResponse(httpStatusBadGateway, 'Nix cache storage error')),
-      ),
-  }),
-)
+    ? yield* handlePut(request, target, cacheKey)
+    : yield* handleRead(request, target, cacheKey)
+}).pipe(catchNixCacheProxyErrors)
+
+export const handleNixCacheReadOnlyRequest: Effect.Effect<
+  HttpServerResponse.HttpServerResponse,
+  never,
+  HttpServerRequest.HttpServerRequest | NixCacheBindings
+> = Effect.gen(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return errorResponse(httpStatusForbidden, 'Read-only cache host allows only GET and HEAD methods')
+  }
+  const target = yield* resolveValidatedTarget(request)
+  return yield* handleRead(request, target, nixCacheKey(target.key))
+}).pipe(catchNixCacheProxyErrors)
 
 export const nixCacheRoutes = [
   HttpRouter.route('*', '/nix-cache-info', handleNixCacheRequest),
   HttpRouter.route('*', '/:narinfo', handleNixCacheRequest),
   HttpRouter.route('*', '/nar/:nar', handleNixCacheRequest),
+]
+
+export const nixCacheReadOnlyRoutes = [
+  ...routesForMethods(['GET', 'HEAD'], '/nix-cache-info', handleNixCacheReadOnlyRequest),
+  ...routesForMethods(['GET', 'HEAD'], '/:narinfo', handleNixCacheReadOnlyRequest),
+  ...routesForMethods(['GET', 'HEAD'], '/nar/:nar', handleNixCacheReadOnlyRequest),
 ]

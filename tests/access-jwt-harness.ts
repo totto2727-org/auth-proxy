@@ -26,6 +26,7 @@ const testRsaAlgorithm = Signature.rsaPkcs1v15({ hash: Digest.sha256, modulusLen
 
 export const testAccessTeamDomain = 'totto2727.cloudflareaccess.com'
 export const testAccessAud = 'test-access-aud-tag-1234567890'
+export const testAccessReadAud = 'test-access-read-aud-tag-0987654321'
 export const testServiceTokenCn = 'ci-nix-cache-uploader'
 
 export interface TestAccessJwk {
