@@ -39,6 +39,7 @@ jobs:
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
           CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
           CF_ACCESS_READ_AUD: ${{ vars.CF_ACCESS_READ_AUD }}
+          GIT_SIGN_PRIVATE_KEY: ${{ secrets.GIT_SIGN_PRIVATE_KEY }}
         run: |
           eval "$(nix print-dev-env "$GITHUB_WORKSPACE#ci")"
           vp run deploy
