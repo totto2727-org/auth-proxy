@@ -3,7 +3,7 @@ import { describe, expect, it } from '@effect/vitest'
 import { Array, Effect, Predicate, Stream } from 'effect'
 import { HttpClientRequest } from 'effect/http'
 
-import { maxGitSignPayloadBytes } from '#src/git-sign-payload.ts'
+import { gitSignAllowedEmail, maxGitSignPayloadBytes } from '#src/git-sign-payload.ts'
 import type { GitSignConfigEnv } from '#src/git-sign-proxy.ts'
 import {
   httpStatusBadRequest,
@@ -19,7 +19,6 @@ import { invokeGateway, invokeRuntimeFetch, makeTestGatewayContext, runPromise }
 import {
   buildCommitPayload,
   buildTagPayload,
-  defaultAiEmail,
   generateEd25519Fixture,
   generateOpenSshKeyWithKeygen,
   isSshKeygenAvailable,
@@ -67,7 +66,7 @@ const runValidSigningCase = Effect.scoped(
       parents: [sampleSha1Parent, sampleSha1Parent2],
     })
     const sha256Commit = buildCommitPayload({
-      committer: `totto2727-ai <${defaultAiEmail.toUpperCase()}> 1735560000 +0000`,
+      committer: `totto2727-ai <${gitSignAllowedEmail.toUpperCase()}> 1735560000 +0000`,
       parents: [sampleSha256Parent],
       tree: sampleSha256Tree,
     })
@@ -120,63 +119,47 @@ const runValidSigningCase = Effect.scoped(
   }),
 )
 
-const runEmailAllowlistCase = Effect.scoped(
+const runSignerEmailRestrictionCase = Effect.scoped(
   Effect.gen(function* () {
     const runtime = createGitSignProxyRuntime()
     yield* Effect.addFinalizer(() => runPromise(runtime.dispose))
     const fixture = yield* generateEd25519Fixture()
-    const defaultEnv: GitSignConfigEnv = { GIT_SIGN_PRIVATE_KEY: fixture.openSshPrivateKey }
-    const customEnv: GitSignConfigEnv = {
-      GIT_SIGN_ALLOWED_EMAILS: 'Bot-One@Example.COM, bot-two@example.com',
-      GIT_SIGN_PRIVATE_KEY: fixture.openSshPrivateKey,
-    }
-    const invalidEnv: GitSignConfigEnv = {
-      GIT_SIGN_ALLOWED_EMAILS: ' , , ',
-      GIT_SIGN_PRIVATE_KEY: fixture.openSshPrivateKey,
-    }
+    const env: GitSignConfigEnv = { GIT_SIGN_PRIVATE_KEY: fixture.openSshPrivateKey }
+    const allowedCommit = buildCommitPayload({
+      committer: `totto2727-ai <${gitSignAllowedEmail.toUpperCase()}> 1735560000 +0900`,
+    })
+    const allowedTag = buildTagPayload({
+      tagger: `totto2727-ai <${gitSignAllowedEmail.toUpperCase()}> 1735560000 +0900`,
+    })
     const evilCommit = buildCommitPayload({ committer: 'User <evil@example.com> 1735560000 +0900' })
     const evilTag = buildTagPayload({ tagger: 'User <evil@example.com> 1735560000 +0900' })
-    const botCommit = buildCommitPayload({ committer: 'Bot <bot-one@example.com> 1735560000 +0900' })
-    const defaultCommit = buildCommitPayload()
 
+    const acceptedCommit = yield* invokeGateway({
+      context: makeContext('/sign'),
+      env,
+      request: postSignRequest(allowedCommit),
+      runtime,
+    })
+    const acceptedTag = yield* invokeGateway({
+      context: makeContext('/sign'),
+      env,
+      request: postSignRequest(allowedTag),
+      runtime,
+    })
     const disallowedCommit = yield* invokeGateway({
       context: makeContext('/sign'),
-      env: defaultEnv,
+      env,
       request: postSignRequest(evilCommit),
       runtime,
     })
     const disallowedTag = yield* invokeGateway({
       context: makeContext('/sign'),
-      env: defaultEnv,
+      env,
       request: postSignRequest(evilTag),
       runtime,
     })
-    const allowedCustom = yield* invokeGateway({
-      context: makeContext('/sign'),
-      env: customEnv,
-      request: postSignRequest(botCommit),
-      runtime,
-    })
-    const rejectedDefaultOnCustom = yield* invokeGateway({
-      context: makeContext('/sign'),
-      env: customEnv,
-      request: postSignRequest(defaultCommit),
-      runtime,
-    })
-    const invalidAllowlist = yield* invokeGateway({
-      context: makeContext('/sign'),
-      env: invalidEnv,
-      request: postSignRequest(defaultCommit),
-      runtime,
-    })
 
-    return [
-      disallowedCommit.status,
-      disallowedTag.status,
-      allowedCustom.status,
-      rejectedDefaultOnCustom.status,
-      invalidAllowlist.status,
-    ]
+    return [acceptedCommit.status, acceptedTag.status, disallowedCommit.status, disallowedTag.status]
   }),
 )
 
@@ -204,7 +187,7 @@ const runInvalidPayloadsCase = Effect.scoped(
       postSignRequest(commitBody, 'GIT'),
       postSignRequest(commitBody, ''),
       postSignRequest(
-        buildCommitPayload({ committer: `Evil <${defaultAiEmail}> <attacker@example.com> 1735560000 +0900` }),
+        buildCommitPayload({ committer: `Evil <${gitSignAllowedEmail}> <attacker@example.com> 1735560000 +0900` }),
       ),
       postSignRequest(commitBody.replace('\n\n', '\r\n\r\n')),
       postSignRequest(buildTagPayload({ type: 'invalid' })),
@@ -428,35 +411,35 @@ const runInteropCase = Effect.scoped(
         namespace: 'git',
         payloadBytes: textEncoder.encode(commitText),
         signatureArmor: commitSig.bodyText,
-        signerEmail: defaultAiEmail,
+        signerEmail: gitSignAllowedEmail,
       }),
       verifySshSignatureWithKeygen({
         allowedPublicKeyLine: keygenPair.publicKeyLine,
         namespace: 'git',
         payloadBytes: textEncoder.encode(tagText),
         signatureArmor: tagSig.bodyText,
-        signerEmail: defaultAiEmail,
+        signerEmail: gitSignAllowedEmail,
       }),
       verifySshSignatureWithKeygen({
         allowedPublicKeyLine: keygenPair.publicKeyLine,
         namespace: 'git',
         payloadBytes: textEncoder.encode(`${commitText}tampered`),
         signatureArmor: commitSig.bodyText,
-        signerEmail: defaultAiEmail,
+        signerEmail: gitSignAllowedEmail,
       }),
       verifySshSignatureWithKeygen({
         allowedPublicKeyLine: keygenPair.publicKeyLine,
         namespace: 'file',
         payloadBytes: textEncoder.encode(commitText),
         signatureArmor: commitSig.bodyText,
-        signerEmail: defaultAiEmail,
+        signerEmail: gitSignAllowedEmail,
       }),
       verifySshSignatureWithKeygen({
         allowedPublicKeyLine: pkcs8Fixture.publicKeyLine,
         namespace: 'git',
         payloadBytes: textEncoder.encode(commitText),
         signatureArmor: pkcs8Sig.bodyText,
-        signerEmail: defaultAiEmail,
+        signerEmail: gitSignAllowedEmail,
       }),
     ])
 
@@ -485,17 +468,11 @@ describe('auth-proxy-git-sign routes, security, and interop', () => {
     }),
   )
 
-  it.effect('enforces GIT_SIGN_ALLOWED_EMAILS allowlist and defaults to the AI email', () =>
+  it.effect('restricts signing to the fixed AI committer/tagger email case-insensitively', () =>
     Effect.gen(function* () {
-      const statuses = yield* runEmailAllowlistCase
+      const statuses = yield* runSignerEmailRestrictionCase
 
-      expect(statuses).toStrictEqual([
-        httpStatusForbidden,
-        httpStatusForbidden,
-        httpStatusOk,
-        httpStatusForbidden,
-        httpStatusInternalServerError,
-      ])
+      expect(statuses).toStrictEqual([httpStatusOk, httpStatusOk, httpStatusForbidden, httpStatusForbidden])
     }),
   )
 

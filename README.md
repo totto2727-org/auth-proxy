@@ -13,7 +13,7 @@ Zero-secret authentication proxy middleware on Cloudflare Workers, built with Ef
 - **`auth-proxy-monid`** (`src/workers/monid.ts`): Injects `MONID_API_KEY` for `api.monid.ai`.
 - **`auth-proxy-projektor`** (`src/workers/projektor.ts`): Injects `PROJEKTOR_API_TOKEN` for `projektor-api.totto2727.dev`.
 - **`auth-proxy-nix-cache`** (`src/workers/nix-cache.ts`): Private Nix HTTP Binary Cache (`GET`/`HEAD`/`PUT` on `/nix-cache-info`, `/<32-char-nixbase32>.narinfo`, `/nar/<valid-nar-filename>`) for `nix-cache-api.totto2727.dev`, backed by private R2 bucket `NIX_CACHE_BUCKET` (`auth-proxy-nix-cache`), Cloudflare Cache API, and Worker-side Ed25519 `.narinfo` signing with `NIX_CACHE_SIGNING_KEY` (no Basic auth or `netrc` required; Gateway + WARP enforces access).
-- **`auth-proxy-git-sign`** (`src/workers/git-sign.ts`): Signs validated Git commit and annotated tag payloads using OpenSSH `SSHSIG` v1 (SHA-512 + Ed25519) for `git-sign-api.totto2727.dev` (`POST /sign`, `GET /public-key`) with `GIT_SIGN_PRIVATE_KEY` (accepts unencrypted OpenSSH or PKCS#8 Ed25519 keys) and an allowed signer email list `GIT_SIGN_ALLOWED_EMAILS` (defaults to `2000.0727.hayato+ai@gmail.com`). Direct Worker HTTP requests are denied with `403 Forbidden`.
+- **`auth-proxy-git-sign`** (`src/workers/git-sign.ts`): Signs validated Git commit and annotated tag payloads using OpenSSH `SSHSIG` v1 (SHA-512 + Ed25519) for `git-sign-api.totto2727.dev` (`POST /sign`, `GET /public-key`) with `GIT_SIGN_PRIVATE_KEY` (accepts unencrypted OpenSSH or PKCS#8 Ed25519 keys), restricted to the fixed committer/tagger email `2000.0727.hayato+ai@gmail.com`. Direct Worker HTTP requests are denied with `403 Forbidden`.
 
 ## Workers, target hosts, and bindings
 
@@ -28,7 +28,7 @@ Each Worker is scoped to a single service's credential boundary and rejects requ
 | `auth-proxy-monid`              | `src/workers/monid.ts`              | `api.monid.ai`                                                                                    | `MONID_API_KEY`                                                                 |
 | `auth-proxy-projektor`          | `src/workers/projektor.ts`          | `projektor-api.totto2727.dev`                                                                     | `PROJEKTOR_API_TOKEN`                                                           |
 | `auth-proxy-nix-cache`          | `src/workers/nix-cache.ts`          | `nix-cache-api.totto2727.dev` (`/nix-cache-info`, `/*.narinfo`, `/nar/*`)                         | `NIX_CACHE_BUCKET` (private R2), `NIX_CACHE_SIGNING_KEY`                        |
-| `auth-proxy-git-sign`           | `src/workers/git-sign.ts`           | `git-sign-api.totto2727.dev` (`POST /sign`, `GET /public-key`)                                    | `GIT_SIGN_PRIVATE_KEY`, `GIT_SIGN_ALLOWED_EMAILS` (optional var)                |
+| `auth-proxy-git-sign`           | `src/workers/git-sign.ts`           | `git-sign-api.totto2727.dev` (`POST /sign`, `GET /public-key`)                                    | `GIT_SIGN_PRIVATE_KEY`                                                          |
 
 ## Deployment (GitHub Actions + Alchemy)
 
@@ -49,7 +49,6 @@ Configure the GitHub `production` environment ([`Settings -> Environments -> pro
 | `PROJEKTOR_API_TOKEN`          | `Secret`   | `auth-proxy-projektor`          | Scoped Bearer token for Projektor API ([how to create it](docs/service-credentials.md#4-create-projektor_api_token))                                                                                                       |
 | `NIX_CACHE_SIGNING_KEY`        | `Secret`   | `auth-proxy-nix-cache`          | Nix Ed25519 binary cache signing key (`<key-name>:<base64-64byte-keypair>`) for Worker-side `.narinfo` signing ([how to create it](docs/service-credentials.md#5-create-nix_cache_signing_key))                            |
 | `GIT_SIGN_PRIVATE_KEY`         | `Secret`   | `auth-proxy-git-sign`           | Unencrypted OpenSSH or PKCS#8 Ed25519 private key for Worker-side Git `SSHSIG` v1 signing ([how to create it](docs/service-credentials.md#6-create-git_sign_private_key))                                                  |
-| `GIT_SIGN_ALLOWED_EMAILS`      | `Variable` | `auth-proxy-git-sign`           | Optional comma-separated list of allowed committer/tagger email addresses (defaults to `2000.0727.hayato+ai@gmail.com`)                                                                                                    |
 
 ## Verification
 

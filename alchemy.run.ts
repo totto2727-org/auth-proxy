@@ -1,6 +1,6 @@
 import * as Cloudflare from '@alchemy.run/cloudflare'
 import { ALCHEMY_DEV, localState, Stack } from 'alchemy'
-import { Config, Effect, Layer, String } from 'effect'
+import { Config, Effect, Layer } from 'effect'
 import type { Redacted } from 'effect'
 
 // Alchemy binds Redacted<string> values in Worker env as Cloudflare Worker secret_text bindings.
@@ -145,21 +145,12 @@ const createNixCacheProxyWorker = Effect.gen(function* () {
   })
 })
 
-const defaultGitSignAllowedEmails = '2000.0727.hayato+ai@gmail.com'
-
 const createGitSignProxyWorker = Effect.gen(function* () {
   const gitSignPrivateKey = yield* bindWorkerSecret('GIT_SIGN_PRIVATE_KEY')
-  const rawAllowedEmails = yield* Config.String('GIT_SIGN_ALLOWED_EMAILS').pipe(
-    Config.withDefault(defaultGitSignAllowedEmails),
-  )
-  const gitSignAllowedEmails = String.isEmpty(String.trim(rawAllowedEmails))
-    ? defaultGitSignAllowedEmails
-    : String.trim(rawAllowedEmails)
 
   return yield* Cloudflare.Worker('auth-proxy-git-sign', {
     compatibility: workerCompatibility,
     env: {
-      GIT_SIGN_ALLOWED_EMAILS: gitSignAllowedEmails,
       GIT_SIGN_PRIVATE_KEY: gitSignPrivateKey,
     },
     main: './src/workers/git-sign.ts',

@@ -11,6 +11,7 @@ import {
   encodeSshUint32,
   formatOpenSshPublicKeyLine,
 } from '#src/git-sign-key.ts'
+import { gitSignAllowedEmail } from '#src/git-sign-payload.ts'
 
 const zeroExitCode = 0
 const zeroOffset = 0
@@ -177,7 +178,6 @@ export const sampleSha1Parent = '1111111111111111111111111111111111111111'
 export const sampleSha1Parent2 = '2222222222222222222222222222222222222222'
 export const sampleSha256Tree = 'a'.repeat(sha256HexLength)
 export const sampleSha256Parent = 'b'.repeat(sha256HexLength)
-export const defaultAiEmail = '2000.0727.hayato+ai@gmail.com'
 
 export const buildCommitPayload = (options?: {
   author?: string
@@ -189,8 +189,8 @@ export const buildCommitPayload = (options?: {
 }): string => {
   const tree = options?.tree ?? sampleSha1Tree
   const parents = options?.parents ?? [sampleSha1Parent]
-  const author = options?.author ?? `totto2727-ai <${defaultAiEmail}> 1735560000 +0900`
-  const committer = options?.committer ?? `totto2727-ai <${defaultAiEmail}> 1735560000 +0900`
+  const author = options?.author ?? `totto2727-ai <${gitSignAllowedEmail}> 1735560000 +0900`
+  const committer = options?.committer ?? `totto2727-ai <${gitSignAllowedEmail}> 1735560000 +0900`
   const extraHeaders = options?.extraHeaders ?? ''
   const message = options?.message ?? 'feat: add git signing worker\n'
   const lines = [
@@ -216,7 +216,7 @@ export const buildTagPayload = (options?: {
   const object = options?.object ?? sampleSha1Parent
   const objectType = options?.type ?? 'commit'
   const tag = options?.tag ?? 'v1.0.0'
-  const tagger = options?.tagger ?? `totto2727-ai <${defaultAiEmail}> 1735560000 +0900`
+  const tagger = options?.tagger ?? `totto2727-ai <${gitSignAllowedEmail}> 1735560000 +0900`
   const extraHeaders = options?.extraHeaders ?? ''
   const message = options?.message ?? 'Release v1.0.0\n'
   const lines = [`object ${object}`, `type ${objectType}`, `tag ${tag}`, `tagger ${tagger}`]

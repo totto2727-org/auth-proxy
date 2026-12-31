@@ -9,7 +9,6 @@ import {
   extractSignerEmail,
   isAllowedSignerEmail,
   maxGitSignPayloadBytes,
-  parseAllowedEmails,
   parseGitSignPayload,
   validateGitSignNamespace,
 } from './git-sign-payload.ts'
@@ -54,19 +53,16 @@ interface ChunkAccumulator {
 }
 
 export interface GitSignConfigEnv {
-  GIT_SIGN_ALLOWED_EMAILS?: string | undefined
   GIT_SIGN_PRIVATE_KEY?: string | undefined
 }
 
 export interface GitSignConfigShape {
-  allowedEmails: Effect.Effect<string[], DomainProxyError>
   privateKey: Effect.Effect<Redacted.Redacted, DomainProxyError>
 }
 
 export class GitSignConfig extends Context.Service<GitSignConfig, GitSignConfigShape>()('auth-proxy/GitSignConfig') {}
 
 export const makeGitSignConfig = (env: GitSignConfigEnv): GitSignConfigShape => ({
-  allowedEmails: parseAllowedEmails(env.GIT_SIGN_ALLOWED_EMAILS),
   privateKey: decodeNonEmptySecret(env.GIT_SIGN_PRIVATE_KEY, 'GIT_SIGN_PRIVATE_KEY'),
 })
 
@@ -189,10 +185,8 @@ const handleSignRoute: Effect.Effect<
     return validated.failure
   }
   const { namespace, parsedPayload } = validated.success
-  const config = yield* GitSignConfig
-  const allowedEmails = yield* config.allowedEmails
   const signerEmail = extractSignerEmail(parsedPayload)
-  if (!isAllowedSignerEmail(signerEmail, allowedEmails)) {
+  if (!isAllowedSignerEmail(signerEmail)) {
     return errorResponse(httpStatusForbidden, 'Signer email is not allowed')
   }
   const signingKey = yield* loadParsedSigningKey

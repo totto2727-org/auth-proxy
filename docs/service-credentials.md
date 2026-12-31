@@ -190,7 +190,7 @@ nix key convert-secret-to-public < nix-cache.sec > nix-cache.pub
 
 ## 6. Create `GIT_SIGN_PRIVATE_KEY`
 
-`auth-proxy-git-sign` signs validated Git commit and annotated tag payloads with OpenSSH `SSHSIG` v1 (SHA-512 + Ed25519) behind Cloudflare Gateway + WARP on `git-sign-api.totto2727.dev`. It rejects non-`git` `X-Git-Sign-Namespace` headers (`400`), payloads larger than `1 MiB` (`413`), commits that already contain a `gpgsig` header (`400`), non-Git payloads (`400`), and committer/tagger emails outside `GIT_SIGN_ALLOWED_EMAILS` (`403`, defaulting to `2000.0727.hayato+ai@gmail.com`).
+`auth-proxy-git-sign` signs validated Git commit and annotated tag payloads with OpenSSH `SSHSIG` v1 (SHA-512 + Ed25519) behind Cloudflare Gateway + WARP on `git-sign-api.totto2727.dev`. It rejects non-`git` `X-Git-Sign-Namespace` headers (`400`), payloads larger than `1 MiB` (`413`), commits that already contain a `gpgsig` header (`400`), non-Git payloads (`400`), and committer/tagger emails other than `2000.0727.hayato+ai@gmail.com` (`403`).
 
 ### Generating the Ed25519 key pair
 
@@ -203,7 +203,6 @@ ssh-keygen -t ed25519 -N "" -C "auth-proxy-git-sign" -f git-sign-ed25519
 - Upload the contents of `git-sign-ed25519` to the `production` GitHub Environment secret `GIT_SIGN_PRIVATE_KEY` (unencrypted OpenSSH and PKCS#8 Ed25519 PEM formats are both accepted), then delete the local `git-sign-ed25519` private key file.
 - Register the contents of `git-sign-ed25519.pub` on the `totto2727-ai` GitHub account under **Settings → SSH and GPG keys → New SSH key** with **Key type** set to **Signing Key** (do not register it as an Authentication Key).
 - `GET https://git-sign-api.totto2727.dev/public-key` (behind Gateway + WARP) returns the identical OpenSSH public key line (`ssh-ed25519 <base64> auth-proxy-git-sign`).
-- Optionally set `GIT_SIGN_ALLOWED_EMAILS` as a comma-separated `production` environment variable to override the default `2000.0727.hayato+ai@gmail.com`.
 
 ## 7. Register the secrets in the `production` environment
 

@@ -1,11 +1,8 @@
 import { Array, Data, Effect, Match, Option, Predicate, Schema, String } from 'effect'
 
-import { makeDomainProxyError } from './proxy.ts'
-import type { DomainProxyError } from './proxy.ts'
-
 export const maxGitSignPayloadBytes = 1_048_576
 export const gitSignNamespace = 'git'
-export const defaultGitSignAllowedEmail = '2000.0727.hayato+ai@gmail.com'
+export const gitSignAllowedEmail = '2000.0727.hayato+ai@gmail.com'
 
 const zeroLength = 0
 const oneStep = 1
@@ -25,17 +22,13 @@ const tagTypePattern = /^type (?<objectType>commit|tree|blob|tag)$/u
 const extraHeaderPattern = /^(?<name>[A-Za-z][A-Za-z0-9-]*) (?<value>.*)$/u
 const gitIdentPattern =
   /^(?<name>[^<>\r\n\0]+?) <(?<email>[^<>\s\r\n\0]+)> (?<timestamp>\d+) (?<tz>[+-](?:[01]\d|2[0-3])[0-5]\d)$/u
-const allowedEmailPattern = /^[^<>\s@]+@[^<>\s@]+$/u
 const commitReservedHeaders = new Set(['tree', 'parent', 'author', 'committer'])
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
 
 const GitTagObjectTypeSchema = Schema.Literals(['commit', 'tree', 'blob', 'tag'])
-const AllowedEmailValueSchema = Schema.String.check(Schema.isPattern(allowedEmailPattern))
-const AllowedEmailSchema = Schema.Trim.pipe(Schema.decodeTo(AllowedEmailValueSchema))
 
 const decodeGitTagObjectTypeOption = Schema.decodeUnknownOption(GitTagObjectTypeSchema)
-const decodeAllowedEmail = Schema.decodeEffect(AllowedEmailSchema)
 
 export type GitTagObjectType = typeof GitTagObjectTypeSchema.Type
 
@@ -85,35 +78,8 @@ export const validateGitSignNamespace = (
   )
 }
 
-export const parseAllowedEmails = (raw: string | undefined): Effect.Effect<string[], DomainProxyError> =>
-  Effect.gen(function* () {
-    if (Predicate.isNullish(raw) || String.isEmpty(String.trim(raw))) {
-      return [defaultGitSignAllowedEmail]
-    }
-    const candidates = Array.filter(
-      Array.map(String.split(raw, ','), (entry) => String.toLowerCase(String.trim(entry))),
-      (entry) => !String.isEmpty(entry),
-    )
-    if (Array.isReadonlyArrayEmpty(candidates)) {
-      return yield* Effect.fail(
-        makeDomainProxyError.ProxyConfigInvalid({
-          reason: 'GIT_SIGN_ALLOWED_EMAILS must contain at least one valid email address',
-        }),
-      )
-    }
-    return yield* Effect.forEach(candidates, (email) =>
-      decodeAllowedEmail(email).pipe(
-        Effect.mapError(() =>
-          makeDomainProxyError.ProxyConfigInvalid({
-            reason: 'GIT_SIGN_ALLOWED_EMAILS contains an invalid email address',
-          }),
-        ),
-      ),
-    )
-  })
-
-export const isAllowedSignerEmail = (email: string, allowedEmails: string[]): boolean =>
-  Array.contains(allowedEmails, String.toLowerCase(String.trim(email)))
+export const isAllowedSignerEmail = (email: string): boolean =>
+  String.toLowerCase(String.trim(email)) === gitSignAllowedEmail
 
 const failPayload = (reason: string): Effect.Effect<never, GitSignPayloadError> =>
   Effect.fail(new GitSignPayloadError({ reason }))
